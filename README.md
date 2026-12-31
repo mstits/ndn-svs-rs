@@ -1,0 +1,60 @@
+# Rust NDN packets, validation and SVS v3
+
+The core builds exact Interests, signs and verifies NDN Data, constructs SVS publication names and reconciles [SVS v3](https://github.com/named-data/StateVectorSync/blob/8f0b1c5332ff7e7c56b8c5edc247e5f42b671b11/Specification.md) vectors. Its PyO3 and Node-API modules expose the same Rust functions to two [live agents](../ndn-agent-lab/README.md). The optional Unix client and responder support the [Rust MCP server](../ndn-mcp-rs/README.md) and [Rust repository](../ndn-repo-rs/README.md).
+
+The library implements the vector portion of the [C++ version vector](https://github.com/named-data/ndn-svs/blob/f03c991568be6e0d373b61b5f83c7521e6a13476/ndn-svs/version-vector.cpp) and [merge operation](https://github.com/named-data/ndn-svs/blob/f03c991568be6e0d373b61b5f83c7521e6a13476/ndn-svs/core.cpp). It is written from the protocol description and uses [Quarmire's Rust TLV reader and writer](https://github.com/Quarmire/ndn-rs/tree/00b46023f1c380904c43bc1d2be5a43f523dcfcb/crates/core/ndn-tlv). No C++ library is needed.
+
+## Run
+
+Tested with Rust 1.95. The first build needs Git and network access for dependencies.
+
+```sh
+cargo build --locked
+cargo test --locked
+cargo run --locked --example compare
+printf 'c900\nc90fca0d0703080161d206d40102d60105\n' | target/debug/svs-v3-lab 100
+```
+
+The final command compares an empty vector with a peer advertising publications 1 through 5 under `/a` at bootstrap time 2. The argument is the receiver's current Unix time in seconds. Standard input is two newline-separated, hex-encoded StateVector TLVs, local first. Output is JSON. `merged` is a hex TLV. Each item in `missing` carries the complete encoded Name in `nameTlv`, and decimal strings for `boot`, `first` and `last` to preserve 64-bit values across runtimes. Endpoints are inclusive.
+
+The library exposes `Vector::decode`, `reconcile` and `encode`. It accepts arbitrary input order, combines repeated pairs by maximum and keeps empty nodes. It emits [canonical Name order](https://docs.named-data.net/NDN-packet-spec/current/name.html#canonical-order) and sorts epochs numerically. Zero sequence numbers, extra fields, truncated encodings and bootstrap times more than 24 hours ahead are rejected. The 8,800-byte input and merged vector ceiling is a local resource bound. Large gaps remain ranges.
+
+## Reproduce the cross-language check
+
+The [fixture](interop/restart.json) covers three producers, a restart, a stale claim and a sequence crossing 255. The independent checks use a sibling agent lab environment, Node 24.24 and the [NDNd source](https://github.com/named-data/ndnd/tree/c269ab623a92e8bee759a8b8e88655d14acd6ba1/std/ndn/svs/v3) with Go 1.27. Run from this directory after building. For Python, prepare the environment in [the agent lab](../ndn-agent-lab/README.md) first.
+
+```sh
+../ndn-agent-lab/.venv/bin/python interop/check.py target/debug/svs-v3-lab
+npm ci --prefix interop --ignore-scripts --no-audit --no-fund
+node interop/check.mjs target/debug/svs-v3-lab
+here="$PWD"
+checkout="$(mktemp -d)"
+git clone -q https://github.com/named-data/ndnd.git "$checkout"
+git -C "$checkout" checkout -q --detach c269ab623a92e8bee759a8b8e88655d14acd6ba1
+(cd "$checkout" && go run "$here/interop/check.go" "$here/interop/restart.json")
+```
+
+Python and JavaScript construct their own state and check Rust's merged bytes and missing ranges. The Go check parses and re-encodes the three vectors, and checks the two epochs in the merged state. The C++ implementation was reviewed as source only. Empty nodes and duplicate fields can have different semantics across libraries. The fixture omits those cases, and JavaScript fixtures use safe integers.
+
+The comparison example measures the pinned [neighbor advertisement codec](https://github.com/Quarmire/ndn-rs/blob/00b46023f1c380904c43bc1d2be5a43f523dcfcb/crates/protocols/ndn-svs-core/src/codec.rs) on the group fixture. It recovers one pair on each input. The group implementation preserves 2, 4 and 4 pairs. This result applies to those functions and inputs only.
+
+## Native bindings
+
+Run `../ndn-agent-lab/setup.sh` for the whole lab, or `./build-bindings.sh /absolute/path/to/venv/bin/python` from this directory for just the bindings. The helper builds the Node module in `bindings/node` and installs the Python extension into the supplied virtual environment using uv. It supports macOS and Linux. The [Node declarations](bindings/node/index.d.ts) list argument types.
+
+| Python `import ndn_core` | Node `require("./bindings/node")` | Purpose |
+| --- | --- | --- |
+| `interest` | `interest` | Exact MustBeFresh Interest with a random nonce and lifetime in ms |
+| `public_key` | `publicKey` | Derive a raw 32-byte Ed25519 pin from a 32-byte secret seed |
+| `sign_data` | `signData` | Sign a Blob with a named locator and freshness in ms |
+| `verify_data` | `verifyData` | Match the expected name, locator and public key before releasing content |
+| `publication_name` | `publicationName` | Concatenate the node and group names with typed timestamp and sequence components |
+| `reconcile_json` | `reconcileJson` | Calculate merged state and missing intervals from two binary state vectors |
+
+Names are complete Name TLVs. Use Python bytes or Node Buffers. JavaScript uses bigint for epochs and sequence numbers. The bindings leave async socket management to the hosts. Neither runtime shells out to the vector CLI.
+
+## Protocol boundaries
+
+The [packet module](src/packet.rs) implements a narrow [v0.3 Data](https://docs.named-data.net/NDN-packet-spec/current/data.html) profile with Content, optional Blob type and freshness, and Ed25519 with a Name KeyLocator. Verification covers the original signed bytes. Unknown or unsupported fields are rejected. The `unix-client` feature adds bounded single-packet fetch and exact Interest replies on a local forwarder face. It handles bare Data and a subset of unfragmented NDNLPv2. The [catalog crate](crates/catalog/src/lib.rs) shares operator-selected names, public keys and optional packet digests.
+
+This is a prototype. Authenticate announcements before merging and keep successful delivery state separate from advertised progress. Full Sync timers, trust chains, certificate enrollment, segmentation and browser transports are outside the current scope.

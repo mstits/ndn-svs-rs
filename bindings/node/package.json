@@ -1,0 +1,7 @@
+{
+  "name": "ndn-core-lab",
+  "version": "0.1.0",
+  "private": true,
+  "main": "ndn.node",
+  "types": "index.d.ts"
+}

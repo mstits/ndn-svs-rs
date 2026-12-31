@@ -1,0 +1,32 @@
+[package]
+name = "svs-v3-lab"
+edition = "2024"
+version = "0.1.0"
+publish = false
+
+[dependencies]
+ed25519-dalek = "2.2"
+getrandom = "0.3"
+bytes = "1"
+hex = "0.4"
+ndn-tlv = { git = "https://github.com/Quarmire/ndn-rs", rev = "00b46023f1c380904c43bc1d2be5a43f523dcfcb" }
+serde_json = "1"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt"] }
+ndn-svs-core = { git = "https://github.com/Quarmire/ndn-rs", rev = "00b46023f1c380904c43bc1d2be5a43f523dcfcb" }
+
+[workspace]
+members = ["bindings/python", "bindings/node", "crates/catalog"]
+resolver = "3"
+
+[features]
+unix-client = ["dep:tokio"]
+
+[dependencies.tokio]
+version = "1"
+optional = true
+features = ["net", "io-util", "time"]

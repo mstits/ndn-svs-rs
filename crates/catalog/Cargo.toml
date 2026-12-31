@@ -1,0 +1,11 @@
+[package]
+name = "ndn-catalog"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+svs-v3-lab = { path = "../..", features = ["unix-client"] }
+hex = "0.4"
+sha2 = "0.10"

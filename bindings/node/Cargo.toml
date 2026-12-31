@@ -1,0 +1,18 @@
+[package]
+name = "ndn-core-node"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+test = false
+doctest = false
+
+[dependencies]
+napi = { version = "3", default-features = false, features = ["napi8"] }
+napi-derive = "3"
+svs-v3-lab = { path = "../.." }
+
+[build-dependencies]
+napi-build = "2"
