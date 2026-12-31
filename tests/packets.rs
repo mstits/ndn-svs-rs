@@ -73,3 +73,27 @@ fn repository_rejects_prefix_and_parameter_interests() {
         assert_eq!(exact_interest_name(&hex::decode(wire).unwrap()), None);
     }
 }
+
+#[test]
+fn segmentation_requires_a_consistent_signed_final_block() {
+    let root = generic_name("/measurements").unwrap();
+    let key = generic_name("/producer/KEY/run").unwrap();
+    let pin = public_key(&[5; 32]).unwrap();
+    let data = sign_segment(&root, &key, b"second", &[5; 32], 1, 2).unwrap();
+    assert_eq!(
+        verify_segment(&data, &root, &key, &pin, 1, 2).unwrap(),
+        &b"second"[..]
+    );
+    assert!(verify_segment(&data, &root, &key, &pin, 1, 3).is_err());
+    assert!(verify_segment(&data, &root, &key, &pin, 0, 2).is_err());
+    assert!(verify_segment(&data, &root, &key, &pin, 1, 0).is_err());
+    let other = sign_data(
+        &segment_name(&root, 1).unwrap(),
+        &key,
+        b"second",
+        &[5; 32],
+        1000,
+    )
+    .unwrap();
+    assert!(verify_segment(&other, &root, &key, &pin, 1, 2).is_err());
+}

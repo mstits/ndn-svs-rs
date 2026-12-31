@@ -114,6 +114,17 @@ pub fn sign_data(
     seed: &[u8],
     freshness_ms: u32,
 ) -> Result<Bytes> {
+    sign_blob(name, key_name, content, seed, freshness_ms, None)
+}
+
+fn sign_blob(
+    name: &[u8],
+    key_name: &[u8],
+    content: &[u8],
+    seed: &[u8],
+    freshness_ms: u32,
+    last: Option<u32>,
+) -> Result<Bytes> {
     name_value(name)?;
     name_value(key_name)?;
     bounded(content)?;
@@ -121,7 +132,10 @@ pub fn sign_data(
     let mut body = TlvWriter::new();
     body.write_raw(name);
     body.write_nested(META, |meta| {
-        write_number(meta, FRESHNESS, freshness_ms.into())
+        write_number(meta, FRESHNESS, freshness_ms.into());
+        if let Some(last) = last {
+            meta.write_nested(26, |component| write_number(component, 50, last.into()));
+        }
     });
     body.write_tlv(CONTENT, content);
     body.write_nested(SIG_INFO, |info| {
@@ -139,6 +153,16 @@ pub fn sign_data(
 /// Return the content only after matching both expected names and verifying
 /// the original signed bytes. No network key lookup or trust in packet metadata.
 pub fn verify_data(wire: &[u8], name: &[u8], key_name: &[u8], pin: &[u8]) -> Result<Bytes> {
+    verify_blob(wire, name, key_name, pin, None)
+}
+
+fn verify_blob(
+    wire: &[u8],
+    name: &[u8],
+    key_name: &[u8],
+    pin: &[u8],
+    last: Option<u32>,
+) -> Result<Bytes> {
     let expected = name_value(name)?;
     name_value(key_name)?;
     let body = unwrap_tlv(wire, DATA)?;
@@ -154,7 +178,16 @@ pub fn verify_data(wire: &[u8], name: &[u8], key_name: &[u8], pin: &[u8]) -> Res
         if meta.peek_type() == Ok(FRESHNESS) {
             number(take(&mut meta, FRESHNESS)?)?;
         }
+        if let Some(last) = last {
+            let mut final_id = TlvWriter::new();
+            write_number(&mut final_id, 50, last.into());
+            if take(&mut meta, 26)? != final_id.finish() {
+                return Err("wrong FinalBlockId");
+            }
+        }
         complete(&meta)?;
+    } else if last.is_some() {
+        return Err("missing FinalBlockId");
     }
     let content = take(&mut fields, CONTENT)?;
     let mut info = TlvReader::new(take(&mut fields, SIG_INFO)?);
@@ -216,4 +249,52 @@ pub fn exact_interest_name(wire: &[u8]) -> Option<Bytes> {
         return None;
     }
     (reader.is_empty() && !value.is_empty()).then_some(name)
+}
+
+/// Typed SegmentNameComponent. Resource policy is applied by the application.
+pub fn segment_name(base: &[u8], index: u32) -> Result<Bytes> {
+    let prefix = name_value(base)?;
+    let mut out = TlvWriter::new();
+    out.write_nested(NAME, |body| {
+        body.write_raw(&prefix);
+        write_number(body, 50, index.into());
+    });
+    finish(out)
+}
+
+/// Produce one immutable segment. The caller must use the same last index throughout.
+pub fn sign_segment(
+    base: &[u8],
+    key_name: &[u8],
+    content: &[u8],
+    seed: &[u8],
+    index: u32,
+    last: u32,
+) -> Result<Bytes> {
+    if index > last {
+        return Err("index past final segment");
+    }
+    sign_blob(
+        &segment_name(base, index)?,
+        key_name,
+        content,
+        seed,
+        60000,
+        Some(last),
+    )
+}
+
+/// Check the exact segment and the final index against a trusted manifest.
+pub fn verify_segment(
+    wire: &[u8],
+    base: &[u8],
+    key_name: &[u8],
+    pin: &[u8],
+    index: u32,
+    last: u32,
+) -> Result<Bytes> {
+    if index > last {
+        return Err("index past final segment");
+    }
+    verify_blob(wire, &segment_name(base, index)?, key_name, pin, Some(last))
 }

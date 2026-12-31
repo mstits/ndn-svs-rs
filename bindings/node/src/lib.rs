@@ -9,11 +9,11 @@ fn integer(n: BigInt) -> Result<u64> {
     }
 }
 
-fn millis(n: f64) -> Result<u32> {
+fn unsigned32(n: f64) -> Result<u32> {
     if n >= 0.0 && n <= u32::MAX as f64 && n.fract() == 0.0 {
         Ok(n as u32)
     } else {
-        Err(Error::from_reason("expected unsigned 32-bit milliseconds"))
+        Err(Error::from_reason("expected unsigned 32-bit value"))
     }
 }
 
@@ -34,7 +34,7 @@ pub fn sign_data(
     freshness_ms: f64,
 ) -> Result<Buffer> {
     Ok(
-        packet::sign_data(&name, &key_name, &content, &seed, millis(freshness_ms)?)
+        packet::sign_data(&name, &key_name, &content, &seed, unsigned32(freshness_ms)?)
             .map_err(Error::from_reason)?
             .to_vec()
             .into(),
@@ -51,7 +51,7 @@ pub fn verify_data(wire: Buffer, name: Buffer, key_name: Buffer, pin: Buffer) ->
 
 #[napi]
 pub fn interest(name: Buffer, lifetime_ms: f64) -> Result<Buffer> {
-    Ok(packet::interest(&name, millis(lifetime_ms)?)
+    Ok(packet::interest(&name, unsigned32(lifetime_ms)?)
         .map_err(Error::from_reason)?
         .to_vec()
         .into())
@@ -75,4 +75,106 @@ pub fn publication_name(
 #[napi]
 pub fn reconcile_json(local: Buffer, peer: Buffer, now: BigInt) -> Result<String> {
     svs_v3_lab::reconcile_json(&local, &peer, integer(now)?).map_err(Error::from_reason)
+}
+
+#[napi]
+pub fn authorize(
+    wire: Buffer,
+    root: String,
+    role: String,
+    action: String,
+    authority: Buffer,
+    now: BigInt,
+) -> Result<String> {
+    svs_v3_lab::discovery::authorize(&wire, &root, &role, &action, &authority, integer(now)?)
+        .map_err(Error::from_reason)
+}
+
+#[napi]
+pub fn segment_name(base: Buffer, index: f64) -> Result<Buffer> {
+    Ok(packet::segment_name(&base, unsigned32(index)?)
+        .map_err(Error::from_reason)?
+        .to_vec()
+        .into())
+}
+
+#[napi]
+pub fn sign_segment(
+    base: Buffer,
+    key: Buffer,
+    content: Buffer,
+    seed: Buffer,
+    index: f64,
+    last: f64,
+) -> Result<Buffer> {
+    Ok(packet::sign_segment(
+        &base,
+        &key,
+        &content,
+        &seed,
+        unsigned32(index)?,
+        unsigned32(last)?,
+    )
+    .map_err(Error::from_reason)?
+    .to_vec()
+    .into())
+}
+
+#[napi]
+pub fn verify_segment(
+    wire: Buffer,
+    base: Buffer,
+    key: Buffer,
+    pin: Buffer,
+    index: f64,
+    last: f64,
+) -> Result<Buffer> {
+    Ok(packet::verify_segment(
+        &wire,
+        &base,
+        &key,
+        &pin,
+        unsigned32(index)?,
+        unsigned32(last)?,
+    )
+    .map_err(Error::from_reason)?
+    .to_vec()
+    .into())
+}
+
+#[napi]
+pub struct Sync(svs_v3_lab::sync::Sync);
+
+#[napi]
+impl Sync {
+    #[napi(constructor)]
+    pub fn new(period_ms: f64) -> Result<Self> {
+        Ok(Self(
+            svs_v3_lab::sync::Sync::new(unsigned32(period_ms)?).map_err(Error::from_reason)?,
+        ))
+    }
+    #[napi]
+    pub fn wait_ms(&self) -> f64 {
+        self.0.wait_ms() as f64
+    }
+    #[napi]
+    pub fn publish(&mut self, wire: Buffer, now: BigInt) -> Result<()> {
+        self.0
+            .publish(&wire, integer(now)?)
+            .map_err(Error::from_reason)
+    }
+    #[napi]
+    pub fn observe(&mut self, wire: Buffer, now: BigInt) -> Result<()> {
+        self.0
+            .observe(&wire, integer(now)?)
+            .map_err(Error::from_reason)
+    }
+    #[napi]
+    pub fn poll(&mut self) -> Result<Option<Buffer>> {
+        Ok(self
+            .0
+            .poll()
+            .map_err(Error::from_reason)?
+            .map(|b| b.to_vec().into()))
+    }
 }

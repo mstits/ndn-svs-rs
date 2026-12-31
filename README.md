@@ -1,6 +1,6 @@
 # Rust NDN packets, validation and SVS v3
 
-The core builds exact Interests, signs and verifies NDN Data, constructs SVS publication names and reconciles [SVS v3](https://github.com/named-data/StateVectorSync/blob/8f0b1c5332ff7e7c56b8c5edc247e5f42b671b11/Specification.md) vectors. Its PyO3 and Node-API modules expose the same Rust functions to two [live agents](../ndn-agent-lab/README.md). The optional Unix client and responder support the [Rust MCP server](../ndn-mcp-rs/README.md) and [Rust repository](../ndn-repo-rs/README.md).
+The core builds exact Interests, signs and verifies NDN Data, constructs SVS publication names and reconciles [SVS v3](https://github.com/named-data/StateVectorSync/blob/8f0b1c5332ff7e7c56b8c5edc247e5f42b671b11/Specification.md) vectors. Its PyO3 and Node-API modules expose the same Rust functions to two [live agents](https://github.com/mstits/ndn-agent-lab). The optional Unix client and responder support the [Rust MCP server](https://github.com/mstits/ndn-mcp-rs) and [Rust repository](https://github.com/mstits/ndn-repo-rs).
 
 The library implements the vector portion of the [C++ version vector](https://github.com/named-data/ndn-svs/blob/f03c991568be6e0d373b61b5f83c7521e6a13476/ndn-svs/version-vector.cpp) and [merge operation](https://github.com/named-data/ndn-svs/blob/f03c991568be6e0d373b61b5f83c7521e6a13476/ndn-svs/core.cpp). It is written from the protocol description and uses [Quarmire's Rust TLV reader and writer](https://github.com/Quarmire/ndn-rs/tree/00b46023f1c380904c43bc1d2be5a43f523dcfcb/crates/core/ndn-tlv). No C++ library is needed.
 
@@ -19,9 +19,17 @@ The final command compares an empty vector with a peer advertising publications 
 
 The library exposes `Vector::decode`, `reconcile` and `encode`. It accepts arbitrary input order, combines repeated pairs by maximum and keeps empty nodes. It emits [canonical Name order](https://docs.named-data.net/NDN-packet-spec/current/name.html#canonical-order) and sorts epochs numerically. Zero sequence numbers, extra fields, truncated encodings and bootstrap times more than 24 hours ahead are rejected. The 8,800-byte input and merged vector ceiling is a local resource bound. Large gaps remain ranges.
 
+## Live synchronization and signed objects
+
+The [Sync engine](src/sync.rs) tracks progress by producer and epoch. Call `publish` to schedule new local progress immediately, `observe` with authenticated vectors and `poll` when the monotonic timer is due. Use `wait_ms` to schedule the next poll. A poll returns an encoded vector when the host should transmit. The default Rust period is 30 seconds with 10% jitter. The lab uses 1.25 seconds to exercise loss recovery. Older advertisements trigger suppression and aggregation before repair. The runtime handles the outer Interest, its parameter digest and the signed inner Data. Track delivered publications separately from announced progress.
+
+The [lab discovery schema](src/discovery.rs) binds an ephemeral Ed25519 pin to one role under a run authority. The key hash selects the producer prefix. A grant expires after 120 seconds. The reviewer can publish samples, Sync and a decision. The analyst can publish a report, Sync and a receipt. The caller provides the trusted authority pin, expected run, role, action and time. A grant authorizes the peer key. Consumers still verify each packet against that key and the expected name.
+
+The packet API encodes typed SegmentNameComponents and signs FinalBlockId inside MetaInfo. Use a trusted manifest to choose the expected final index, byte count and object digest. Each segment must pass verification before reassembly. The host limits requests and checks the reassembled bytes.
+
 ## Reproduce the cross-language check
 
-The [fixture](interop/restart.json) covers three producers, a restart, a stale claim and a sequence crossing 255. The independent checks use a sibling agent lab environment, Node 24.24 and the [NDNd source](https://github.com/named-data/ndnd/tree/c269ab623a92e8bee759a8b8e88655d14acd6ba1/std/ndn/svs/v3) with Go 1.27. Run from this directory after building. For Python, prepare the environment in [the agent lab](../ndn-agent-lab/README.md) first.
+The [fixture](interop/restart.json) covers three producers, a restart, a stale claim and a sequence crossing 255. The independent checks use a sibling agent lab environment, Node 24.24 and the [NDNd source](https://github.com/named-data/ndnd/tree/c269ab623a92e8bee759a8b8e88655d14acd6ba1/std/ndn/svs/v3) with Go 1.27. Run from this directory after building. For Python, prepare the environment in [the agent lab](https://github.com/mstits/ndn-agent-lab) first.
 
 ```sh
 ../ndn-agent-lab/.venv/bin/python interop/check.py target/debug/svs-v3-lab
@@ -50,6 +58,12 @@ Run `../ndn-agent-lab/setup.sh` for the whole lab, or `./build-bindings.sh /abso
 | `verify_data` | `verifyData` | Match the expected name, locator and public key before releasing content |
 | `publication_name` | `publicationName` | Concatenate the node and group names with typed timestamp and sequence components |
 | `reconcile_json` | `reconcileJson` | Calculate merged state and missing intervals from two binary state vectors |
+| `segment_name` | `segmentName` | Append a typed segment index |
+| `sign_segment` | `signSegment` | Sign a segment with its final index |
+| `verify_segment` | `verifySegment` | Require the exact segment, signer and final index |
+| `issue` | — | Mint a signed grant in the Python launcher |
+| `authorize` | `authorize` | Verify a grant for a specific run, role and action |
+| `Sync` | `Sync` | Schedule announcements and repairs with publish, observe and poll |
 
 Names are complete Name TLVs. Use Python bytes or Node Buffers. JavaScript uses bigint for epochs and sequence numbers. The bindings leave async socket management to the hosts. Neither runtime shells out to the vector CLI.
 
@@ -57,4 +71,4 @@ Names are complete Name TLVs. Use Python bytes or Node Buffers. JavaScript uses 
 
 The [packet module](src/packet.rs) implements a narrow [v0.3 Data](https://docs.named-data.net/NDN-packet-spec/current/data.html) profile with Content, optional Blob type and freshness, and Ed25519 with a Name KeyLocator. Verification covers the original signed bytes. Unknown or unsupported fields are rejected. The `unix-client` feature adds bounded single-packet fetch and exact Interest replies on a local forwarder face. It handles bare Data and a subset of unfragmented NDNLPv2. The [catalog crate](crates/catalog/src/lib.rs) shares operator-selected names, public keys and optional packet digests.
 
-This is a prototype. Authenticate announcements before merging and keep successful delivery state separate from advertised progress. Full Sync timers, trust chains, certificate enrollment, segmentation and browser transports are outside the current scope.
+This is a prototype. Authenticate announcements before merging and keep successful delivery state separate from advertised progress. The lab exercises a finite publisher and consumer. Long-lived membership, general certificate chains, enrollment and browser transports remain outside the current scope.
