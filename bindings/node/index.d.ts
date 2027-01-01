@@ -29,11 +29,21 @@ export interface Outcome {
   worker: string; job: string; skill: Capability; input_sha256: string;
   grant_sha256: string; untrusted_result: unknown;
 }
+export interface Context {
+  mode: string; evidence: Memory[]; scores: Record<string, number>; skipped: number; text_bytes: number;
+}
+export interface Reputation {
+  skills: Partial<Record<Capability, { verified_inputs: number; disputed_inputs: number }>>;
+  worker: string; checked_jobs: number; verified_inputs: number; disputed_inputs: number; ignored: number;
+}
 export class Agent {
   constructor(home: string);
   remember(topic: string, text: string): Promise<Memory>;
   read(id: string): Promise<Memory>;
   recall(query: string): Promise<Search>;
+  prepare(task: string): Promise<Context>;
+  reputation(agent: string): Promise<Reputation>;
+  receive(agent: string, handle: string): Promise<Memory>;
   context(query: string): Promise<Search>;
   discover(): Promise<{agents: Record<string, Card>; unavailable: string[]}>;
   acquire(agent: string, id: string): Promise<Memory>;

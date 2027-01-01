@@ -51,6 +51,39 @@ pub struct Outcome {
     pub untrusted_result: Value,
 }
 
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Assessment {
+    worker: String,
+    response: String,
+    checked_at: u64,
+}
+
+#[derive(Serialize, Debug, Default)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct SkillHistory {
+    pub verified_inputs: usize,
+    pub disputed_inputs: usize,
+}
+
+struct Checked {
+    grant: Grant,
+    outcome: Outcome,
+    input_hash: String,
+    matched: bool,
+}
+
+/// Locally checked records only. A count is evidence of past work, never a grant.
+#[derive(Serialize, Debug, Default)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct Reputation {
+    pub worker: String,
+    pub checked_jobs: usize,
+    pub skills: BTreeMap<String, SkillHistory>,
+    pub verified_inputs: usize,
+    pub disputed_inputs: usize,
+    pub ignored: usize,
+}
+
 fn nonce() -> Result<String> {
     Ok(hex::encode(random()?.as_ref()))
 }
@@ -91,7 +124,7 @@ impl Agent {
         }
         self.update(|s| {
             let hit = self.hit(key, s.items.get(key).ok_or("missing memory")?)?;
-            if hit.author != self.config.name {
+            if hit.author != self.config.name || s.outbox.values().any(|o| o.key == key) {
                 return Err("cannot relist someone else's memory");
             }
             let t = now();
@@ -249,6 +282,7 @@ impl Agent {
             owner: owner.into(),
             wire: hex::encode(wire),
             receipt: Some(receipt),
+            private: None,
         };
         let hit = self.hit(key, &item)?;
         self.update(|s| {
@@ -405,7 +439,11 @@ impl Agent {
         job: &str,
     ) -> Result<Outcome> {
         let hit = self.read(key)?;
-        if !self.peer(worker)?.delegate || !label(job) || hit.author != worker {
+        if !self.peer(worker)?.delegate
+            || !label(job)
+            || hit.author != worker
+            || hit.terms.as_deref() != Some(TERMS)
+        {
             return Err("delegation denied");
         }
         let (card, _) = self.catalog(worker).await?;
@@ -421,24 +459,134 @@ impl Agent {
         let prefix = self.prefix(worker);
         let request = stream::announcement(&generic_name(&format!("{prefix}/run"))?, &raw)?;
         let wire = unix::exchange_wire(self.socket()?, &request).await?;
+        Self::open(&self.dir)?.record(worker, job, &wire, now())
+    }
+
+    fn assess(&self, s: &State, job: &str, a: &Assessment) -> Result<Checked> {
+        let raw = hex::decode(s.jobs.get(job).ok_or("missing grant")?).map_err(|_| "bad grant")?;
+        let g: Grant = self.verify(&self.config.name, &format!("grant/{job}"), &raw)?;
+        if g.issuer != self.config.name
+            || g.worker != a.worker
+            || g.job != job
+            || !self.peer(&a.worker)?.delegate
+            || g.issued > a.checked_at
+            || g.expires <= a.checked_at
+            || g.issued.checked_add(120) != Some(g.expires)
+        {
+            return Err("invalid work record");
+        }
+        let h = self.hit(&g.input, s.items.get(&g.input).ok_or("missing source")?)?;
+        if h.author != g.worker
+            || h.packet_sha256 != g.packet_sha256
+            || h.terms.as_deref() != Some(TERMS)
+        {
+            return Err("invalid work source");
+        }
+        let prefix = self.prefix(&g.worker);
+        let request = stream::announcement(&generic_name(&format!("{prefix}/run"))?, &raw)?;
         let payload = packet::verify_data(
-            &wire,
+            &hex::decode(&a.response).map_err(|_| "bad response")?,
             &packet::interest_name(&request)?,
             &generic_name(&format!("{prefix}/KEY/agent"))?,
-            &self.pin(worker)?,
+            &self.pin(&a.worker)?,
         )?;
         let result: Outcome = decode(&payload)?;
-        let grant: Grant = self.verify(&self.config.name, &format!("grant/{job}"), &raw)?;
-        if grant.expires <= now()
-            || result.worker != worker
-            || result.input_sha256 != hit.packet_sha256
+        if result.worker != g.worker
+            || result.input_sha256 != h.packet_sha256
             || result.job != job
-            || result.skill != skill
+            || result.skill != g.skill
             || result.grant_sha256 != hash(&raw)
         {
             return Err("response outside grant");
         }
-        Ok(result)
+        let matches = compute(&g.skill, &h.untrusted_text)? == result.untrusted_result;
+        Ok(Checked {
+            grant: g,
+            outcome: result,
+            input_hash: hash(h.untrusted_text.as_bytes()),
+            matched: matches,
+        })
+    }
+
+    fn record(&self, worker: &str, job: &str, wire: &[u8], checked_at: u64) -> Result<Outcome> {
+        let assessment = Assessment {
+            worker: worker.into(),
+            response: hex::encode(wire),
+            checked_at,
+        };
+        let (outcome, matched) = self.update(|s| {
+            let Checked {
+                outcome: result,
+                matched,
+                ..
+            } = self.assess(s, job, &assessment)?;
+            // Preserve the first verified response, unless a signed dispute supersedes it.
+            if !matched || !s.assessments.contains_key(job) {
+                s.assessments.insert(job.to_owned(), assessment);
+            }
+            Ok((result, matched))
+        })?;
+        if !matched {
+            return Err("signed result disagrees with local computation");
+        }
+        Ok(outcome)
+    }
+
+    pub fn reputation(&self, worker: &str) -> Result<Reputation> {
+        if !self.peer(worker)?.delegate || !self.peer(worker)?.catalog {
+            return Err("worker not authorized");
+        }
+        let s = self.state()?;
+        let mut r = Reputation {
+            worker: worker.into(),
+            ..Reputation::default()
+        };
+        let mut checked = BTreeMap::new();
+        for (job, a) in &s.assessments {
+            if a.worker != worker {
+                continue;
+            }
+            match self.assess(&s, job, a) {
+                Ok(Checked {
+                    grant,
+                    input_hash,
+                    matched,
+                    ..
+                }) => {
+                    r.checked_jobs += 1;
+                    *checked.entry((grant.skill, input_hash)).or_insert(true) &= matched;
+                }
+                Err(_) => r.ignored += 1,
+            }
+        }
+        for ((skill, _), matched) in checked {
+            let counts = r.skills.entry(skill).or_default();
+            if matched {
+                counts.verified_inputs += 1;
+                r.verified_inputs += 1;
+            } else {
+                counts.disputed_inputs += 1;
+                r.disputed_inputs += 1;
+            }
+        }
+        Ok(r)
+    }
+
+    /// Operator export limited to a single completed, public-input assignment.
+    pub fn proof(&self, job: &str) -> Result<Value> {
+        let s = self.state()?;
+        let a = s.assessments.get(job).ok_or("missing completion")?;
+        let g = self.assess(&s, job, a)?.grant;
+        let item = &s.items[&g.input];
+        let receipt = item.receipt.as_ref().ok_or("missing receipt")?;
+        Ok(
+            json!({"root":self.config.root,"requester":self.config.public_key,
+          "worker":self.peer(&a.worker)?.public_key, "card":receipt.wire, "challenge":receipt.nonce,
+          "packet":item.wire,"grant":s.jobs[job],"response":a.response,"completed":a.checked_at}),
+        )
+    }
+    pub fn result_count(&self) -> Result<usize> {
+        Ok(self.state()?.results.len())
     }
     fn answer(&self, wire: &[u8]) -> Result<Vec<u8>> {
         let Some(name) = packet::exact_interest_name(wire) else {
@@ -453,6 +601,7 @@ impl Agent {
             Some(("card", challenge)) if id(challenge) => {
                 self.seal(tail, &self.card(&state, now()), 1)
             }
+            Some(("sealed", handle)) if id(handle) => self.outgoing(&state, handle, now()),
             Some(("memory", key)) if id(key) => {
                 self.listed(&state, key, now())?;
                 hex::decode(&state.items[key].wire).map_err(|_| "corrupt item")
@@ -504,6 +653,8 @@ mod tests {
                     delegate: true,
                     accept_jobs: false,
                     auto_topics: vec![],
+                    recipient: None,
+                    receive: false,
                 },
             );
             b.peers.insert(
@@ -514,6 +665,8 @@ mod tests {
                     delegate: false,
                     accept_jobs: true,
                     auto_topics: vec![],
+                    recipient: None,
+                    receive: false,
                 },
             );
             b.publish = true;
@@ -626,6 +779,133 @@ mod tests {
         );
         p.worker.config.peers.clear();
         assert!(p.worker.execute(&req, time).is_err());
+        Ok(())
+    }
+    #[test]
+    fn recheck_work_and_deduplicate_signed_disputes() -> Result<()> {
+        let p = Profiles::setup();
+        let h = p.worker.remember("Observation", "one two")?;
+        p.worker.publish(&h.id, 600)?;
+        let challenge = nonce()?;
+        let name = generic_name(&format!("/test/b/card/{challenge}"))?;
+        let wire = p.worker.answer(&packet::interest(&name, 300)?)?;
+        let receipt = Receipt {
+            nonce: challenge,
+            wire: hex::encode(wire),
+            time: now(),
+        };
+        p.buyer.update(|s| {
+            s.items.insert(
+                h.id.clone(),
+                memory::Item {
+                    owner: "b".into(),
+                    wire: p.worker.state()?.items[&h.id].wire.clone(),
+                    receipt: Some(receipt),
+                    private: None,
+                },
+            );
+            Ok(())
+        })?;
+        let t = now();
+        for job in ["one", "two"] {
+            let grant = p.buyer.grant("b", "word-count", job, &h, t)?;
+            let req = stream::announcement(&generic_name("/test/b/run")?, &grant)?;
+            let wire = p.worker.execute(&req, t)?;
+            assert!(p.buyer.record("b", job, &wire, t + 120).is_err());
+            let mut bad = wire.clone();
+            *bad.last_mut().unwrap() ^= 1;
+            assert!(p.buyer.record("b", job, &bad, t).is_err());
+            let mut result = p.buyer.record("b", job, &wire, t)?;
+            p.buyer.record("b", job, &wire, t)?;
+            let history = Agent::open(&p.buyer.dir)?.reputation("b")?;
+            assert_eq!(history.verified_inputs, 1);
+            if job == "two" {
+                assert_eq!(history.checked_jobs, 2);
+                assert_eq!(history.skills["word-count"].verified_inputs, 1);
+                result.untrusted_result = json!({"words": 900});
+                let signed = packet::sign_data(
+                    &packet::interest_name(&req)?,
+                    &generic_name("/test/b/KEY/agent")?,
+                    &encode(&result)?,
+                    p.worker.seed.as_ref(),
+                    1,
+                )?;
+                assert!(p.buyer.record("b", job, &signed, t).is_err());
+                p.buyer.record("b", job, &wire, t)?;
+                let history = p.buyer.reputation("b")?;
+                assert_eq!((history.verified_inputs, history.disputed_inputs), (0, 1));
+            }
+        }
+        p.buyer.forget(&h.id)?;
+        let history = p.buyer.reputation("b")?;
+        assert_eq!((history.ignored, history.checked_jobs), (2, 0));
+        assert!(p.buyer.proof("one").is_err());
+        Ok(())
+    }
+    #[test]
+    fn migrate_legacy_vault_and_preserve_citations() -> Result<()> {
+        let p = Profiles::setup();
+        let h = p.buyer.remember("Private", "Only visible to this owner")?;
+        let dir = &p.buyer.dir;
+        private_file(&dir.join("state.json"), &encode(&p.buyer.state()?)?)?;
+        fs::remove_file(dir.join("state.age")).unwrap();
+        fs::remove_file(dir.join("vault.agekey")).unwrap();
+        assert!(p.buyer.remember("New", "not protected").is_err());
+        p.buyer.protect()?;
+        p.buyer.protect()?;
+        assert!(!dir.join("state.json").exists());
+        assert_eq!(
+            Agent::open(dir)?.read(&h.id)?.packet_sha256,
+            h.packet_sha256
+        );
+        private_file(&dir.join("state.json"), &encode(&State::default())?)?;
+        assert!(p.buyer.protect().is_err());
+        assert!(dir.join("state.json").exists());
+        fs::remove_file(dir.join("vault.agekey")).unwrap();
+        assert!(p.buyer.protect().is_err());
+        assert!(!dir.join("vault.agekey").exists());
+        Ok(())
+    }
+    #[test]
+    fn private_delivery_is_recipient_bound_and_time_limited() -> Result<()> {
+        let mut p = Profiles::setup();
+        let h = p
+            .worker
+            .remember("Unlisted drill", "Inspect the orange beacon.")?;
+        assert!(p.worker.share(&h.id, "a", 120).is_err());
+        p.worker.config.peers.get_mut("a").unwrap().recipient = Some(p.buyer.recipient()?);
+        let handle = p.worker.share(&h.id, "a", 120)?;
+        let t = now();
+        let state = p.worker.state()?;
+        let wire = p.worker.outgoing(&state, &handle, t)?;
+        for part in [&h.topic, &h.untrusted_text, &h.id] {
+            assert!(!wire.windows(part.len()).any(|v| v == part.as_bytes()));
+        }
+        assert!(p.worker.outgoing(&state, &handle, t + 121).is_err());
+        assert!(p.worker.publish(&h.id, 120).is_err());
+        assert!(p.buyer.import("b", &handle, &wire).is_err());
+        p.buyer.config.peers.get_mut("b").unwrap().receive = true;
+        fs::write(p.buyer.dir.join("agent.json"), encode(&p.buyer.config)?).unwrap();
+        let other = p.base.join("other");
+        Agent::init(&other, "a", "/test")?;
+        let mut different = Agent::open(&other)?;
+        different.config.peers = p.buyer.config.peers.clone();
+        assert!(different.import("b", &handle, &wire).is_err());
+        assert!(p.buyer.incoming("b", &handle, &wire, t + 121).is_err());
+        let mut damaged = wire.clone();
+        *damaged.last_mut().unwrap() ^= 1;
+        assert!(p.buyer.import("b", &handle, &damaged).is_err());
+        p.buyer.import("b", &handle, &wire)?;
+        p.buyer.import("b", &handle, &wire)?;
+        assert_eq!(
+            Agent::open(&p.buyer.dir)?.read(&h.id)?.packet_sha256,
+            h.packet_sha256
+        );
+        assert_eq!(p.buyer.inventory()?.len(), 1);
+        p.worker.unshare(&handle)?;
+        assert!(p.worker.outgoing(&p.worker.state()?, &handle, t).is_err());
+        p.buyer.config.peers.clear();
+        assert!(p.buyer.read(&h.id).is_err());
         Ok(())
     }
     #[test]

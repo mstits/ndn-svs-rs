@@ -22,6 +22,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             std::io::stdin().take(3001).read_to_string(&mut body)?;
             emit(agent.remember(topic, &body)?)
         }
+        ("semantic", [dir]) => emit(agent.enable_semantic(Path::new(dir))?),
+        ("prepare", [task]) => emit(agent.prepare(task)?),
+        ("protect", []) => Ok(agent.protect()?),
+        ("recipient", []) => emit(agent.recipient()?),
+        ("share", [id, to, ttl]) => emit(agent.share(id, to, ttl.parse()?)?),
+        ("unshare", [handle]) => Ok(agent.unshare(handle)?),
+        ("receive", [from, handle]) => emit(agent.receive(from, handle).await?),
         ("read", [id]) => emit(agent.read(id)?),
         ("recall", [query]) => emit(agent.recall(query)?),
         ("context", [query]) => emit(agent.context(query).await?),
@@ -29,6 +36,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ("forget", [id]) => Ok(agent.forget(id)?),
         ("withdraw", [id]) => Ok(agent.withdraw(id)?),
         ("serve", []) => Ok(agent.serve().await?),
+        ("proof", [job]) => emit(agent.proof(job)?),
+        ("result-count", []) => emit(agent.result_count()?),
+        ("reputation", [worker]) => emit(agent.reputation(worker)?),
         ("discover", []) => emit(agent.discover().await?),
         ("acquire", [owner, id]) => emit(agent.acquire(owner, id).await?),
         ("delegate", [owner, skill, id, job]) => emit(agent.delegate(owner, skill, id, job).await?),

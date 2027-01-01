@@ -210,6 +210,23 @@ impl Agent {
             ndn_agent::Agent::open(&self.home)?.recall(query)
         })
     }
+    fn prepare(&self, py: Python<'_>, task: &str) -> PyResult<Py<PyAny>> {
+        self.invoke(py, async {
+            ndn_agent::Agent::open(&self.home)?.prepare(task)
+        })
+    }
+    fn reputation(&self, py: Python<'_>, agent: &str) -> PyResult<Py<PyAny>> {
+        self.invoke(py, async {
+            ndn_agent::Agent::open(&self.home)?.reputation(agent)
+        })
+    }
+    fn receive(&self, py: Python<'_>, agent: &str, handle: &str) -> PyResult<Py<PyAny>> {
+        self.invoke(py, async {
+            ndn_agent::Agent::open(&self.home)?
+                .receive(agent, handle)
+                .await
+        })
+    }
     fn context(&self, py: Python<'_>, query: &str) -> PyResult<Py<PyAny>> {
         self.invoke(py, async {
             ndn_agent::Agent::open(&self.home)?.context(query).await

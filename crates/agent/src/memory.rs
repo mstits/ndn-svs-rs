@@ -3,6 +3,8 @@ use super::*;
 #[serde(deny_unknown_fields)]
 pub(crate) struct Item {
     pub owner: String,
+    #[serde(default)]
+    pub private: Option<private::Received>,
     pub wire: String,
     pub receipt: Option<exchange::Receipt>,
 }
@@ -30,12 +32,6 @@ pub struct Search {
     pub memories: Vec<Hit>,
     pub skipped: usize,
     pub unavailable: Vec<String>,
-}
-fn words(s: &str) -> std::collections::BTreeSet<String> {
-    s.split(|c: char| !c.is_alphanumeric())
-        .filter(|w| !w.is_empty())
-        .map(str::to_lowercase)
-        .collect()
 }
 impl Note {
     fn check(&self) -> Result<()> {
@@ -66,7 +62,10 @@ impl Agent {
             return Err("memory identity mismatch");
         }
         let packet_sha256 = hash(&wire);
-        let (terms, acquired_at) = if owner != &self.config.name {
+        let (terms, acquired_at) = if let Some(proof) = &item.private {
+            let issued = self.check_private(owner, key, &wire, proof)?;
+            (Some("private-recipient".to_owned()), Some(issued))
+        } else if owner != &self.config.name {
             let receipt = item.receipt.as_ref().ok_or("missing acquisition record")?;
             self.validate_receipt(owner, receipt, key, &note.topic, &packet_sha256)?;
             (Some(TERMS.to_owned()), Some(receipt.time))
@@ -101,6 +100,7 @@ impl Agent {
                     owner,
                     wire,
                     receipt: None,
+                    private: None,
                 }),
             )
         })
@@ -113,6 +113,7 @@ impl Agent {
     pub fn forget(&self, key: &str) -> Result<()> {
         self.update(|s| {
             s.offers.remove(key);
+            s.outbox.retain(|_, o| o.key != key);
             s.items.remove(key).ok_or("memory not found")?;
             Ok(())
         })
@@ -131,45 +132,11 @@ impl Agent {
         if query.len() > 512 {
             return Err("query too long");
         }
-        let mut terms = words(query);
-        if terms.len() > 1 {
-            let noise = [
-                "a", "the", "an", "and", "for", "to", "in", "on", "of", "what", "is", "was", "did",
-                "do", "we", "it", "before",
-            ];
-            let useful = terms
-                .iter()
-                .filter(|s| !noise.contains(&s.as_str()))
-                .cloned()
-                .collect::<std::collections::BTreeSet<_>>();
-            if !useful.is_empty() {
-                terms = useful;
-            }
-        }
-        if !query.trim().is_empty() && terms.is_empty() {
-            return Err("expected searchable terms");
-        }
-        let mut ranked = vec![];
-        let mut skipped = 0;
-        for (key, item) in self.state()?.items {
-            let Ok(hit) = self.hit(&key, &item) else {
-                skipped += 1;
-                continue;
-            };
-            let title = words(&hit.topic);
-            let text = words(&hit.untrusted_text);
-            let score = 1000 * usize::from(hit.topic.eq_ignore_ascii_case(query))
-                + terms.intersection(&title).count() * 4
-                + terms.intersection(&text).count();
-            if score > 0 || terms.is_empty() {
-                ranked.push((score, hit));
-            }
-        }
-        ranked.sort_by_key(|(s, _)| std::cmp::Reverse(*s));
+        let results = self.search(query, 5, usize::MAX, false)?;
         Ok(Search {
-            memories: ranked.into_iter().take(5).map(|(_, m)| m).collect(),
-            skipped,
-            unavailable: vec![],
+            memories: results.evidence,
+            skipped: results.skipped,
+            unavailable: Vec::new(),
         })
     }
 }

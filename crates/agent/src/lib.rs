@@ -2,8 +2,11 @@
 //! directory, policy and signing key. No query or raw tool input is broadcast.
 mod exchange;
 mod memory;
-pub use exchange::{Card, Offer, Outcome};
+mod private;
+mod semantic;
+pub use exchange::{Card, Offer, Outcome, Reputation, SkillHistory};
 pub use memory::{Hit, Search};
+pub use semantic::Context;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use std::{
@@ -28,6 +31,10 @@ pub struct Peer {
     pub public_key: String,
     #[serde(default)]
     pub catalog: bool,
+    #[serde(default)]
+    pub recipient: Option<String>,
+    #[serde(default)]
+    pub receive: bool,
     #[serde(default)]
     pub delegate: bool,
     #[serde(default)]
@@ -58,6 +65,10 @@ struct State {
     offers: BTreeMap<String, Offer>,
     jobs: BTreeMap<String, String>,
     results: BTreeMap<String, String>,
+    #[serde(default)]
+    assessments: BTreeMap<String, exchange::Assessment>,
+    #[serde(default)]
+    outbox: BTreeMap<String, private::Outgoing>,
 }
 
 pub struct Agent {
@@ -143,6 +154,9 @@ impl Config {
                 || n == &self.name
                 || !id(&p.public_key)
                 || !pins.insert(&p.public_key)
+                || p.recipient
+                    .as_deref()
+                    .is_some_and(|k| k.parse::<age::pq::Recipient>().is_err())
                 || p.auto_topics.len() > 16
                 || p.auto_topics.iter().any(|t| !valid_topic(t))
                 || (!p.auto_topics.is_empty() && !p.catalog)
@@ -174,7 +188,7 @@ impl Agent {
             .map_err(|_| "expected a new profile directory")?;
         private_file(&dir.join(".gitignore"), b"*\n")?;
         private_file(&dir.join("signing.seed"), seed.as_ref())?;
-        private_file(&dir.join("state.json"), &encode(&State::default())?)?;
+        private::create(dir)?;
         private_file(
             &dir.join("agent.json"),
             &serde_json::to_vec_pretty(&cfg).map_err(|_| "configuration error")?,
@@ -212,8 +226,17 @@ impl Agent {
     pub fn config(&self) -> &Config {
         &self.config
     }
-    fn state(&self) -> Result<State> {
-        load(&self.dir.join("state.json"))
+    fn replace_setting(&self, name: &str, raw: &[u8]) -> Result<()> {
+        let directory = File::open(&self.dir).map_err(|_| "missing profile")?;
+        directory.lock().map_err(|_| "cannot lock profile")?;
+        let tmp = self.dir.join("setting.next");
+        if tmp.try_exists().map_err(|_| "cannot check setting")? {
+            fs::remove_file(&tmp).map_err(|_| "cannot clear temporary setting")?;
+        }
+        private_file(&tmp, raw)?;
+        fs::rename(tmp, self.dir.join(name))
+            .and_then(|_| directory.sync_all())
+            .map_err(|_| "cannot commit setting")
     }
     fn update<T>(&self, op: impl FnOnce(&mut State) -> Result<T>) -> Result<T> {
         let directory = File::open(&self.dir).map_err(|_| "missing profile")?;
@@ -227,21 +250,7 @@ impl Agent {
         {
             return Err("agent profile capacity reached");
         }
-        let raw = encode(&state)?;
-        if raw.len() as u64 > MAX_FILE {
-            return Err("profile size limit");
-        }
-        let tmp = self.dir.join("state.next");
-        if tmp
-            .try_exists()
-            .map_err(|_| "cannot check temporary file")?
-        {
-            fs::remove_file(&tmp).map_err(|_| "cannot clear uncommitted state")?;
-        }
-        private_file(&tmp, &raw)?;
-        fs::rename(tmp, self.dir.join("state.json"))
-            .and_then(|_| directory.sync_all())
-            .map_err(|_| "cannot commit agent profile")?;
+        self.write_state(&directory, &state)?;
         Ok(result)
     }
     fn prefix(&self, owner: &str) -> String {

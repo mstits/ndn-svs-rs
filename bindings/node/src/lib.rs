@@ -218,6 +218,29 @@ impl Agent {
         ))
     }
     #[napi]
+    pub async fn prepare(&self, task: String) -> Result<serde_json::Value> {
+        Ok(serde_json::json!(
+            self.open()?.prepare(&task).map_err(Error::from_reason)?
+        ))
+    }
+    #[napi]
+    pub async fn reputation(&self, agent: String) -> Result<serde_json::Value> {
+        Ok(serde_json::json!(
+            self.open()?
+                .reputation(&agent)
+                .map_err(Error::from_reason)?
+        ))
+    }
+    #[napi]
+    pub async fn receive(&self, agent: String, handle: String) -> Result<serde_json::Value> {
+        Ok(serde_json::json!(
+            self.open()?
+                .receive(&agent, &handle)
+                .await
+                .map_err(Error::from_reason)?
+        ))
+    }
+    #[napi]
     pub async fn context(&self, query: String) -> Result<serde_json::Value> {
         Ok(serde_json::json!(
             self.open()?
