@@ -41,3 +41,11 @@ features = ["net", "io-util", "time", "rt", "sync"]
 name = "ndn-peer"
 path = "src/bin/peer/main.rs"
 required-features = ["unix-client"]
+
+# Preserve Mach-O LINKEDIT alignment in release extensions on macOS 27.
+# See rust-lang/rust#157750.
+[profile.release.package.ndn-core-python]
+strip = "none"
+
+[profile.release.package.ndn-core-node]
+strip = "none"

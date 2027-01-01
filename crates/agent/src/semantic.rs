@@ -1,4 +1,4 @@
-//! Exact local search over verified memories. Embeddings never enter the store or the network.
+//! Verified local search with optional encrypted archive candidates.
 use super::*;
 use model2vec_rs::model::StaticModel;
 use std::{
@@ -7,7 +7,7 @@ use std::{
 };
 
 const MODEL: &str = "minishlab/potion-base-8M";
-const MIN_SIM: f32 = 0.42;
+pub(crate) const MIN_SIM: f32 = 0.42;
 static CACHE: Mutex<Option<(PathBuf, Arc<StaticModel>)>> = Mutex::new(None);
 
 fn checked(dir: &Path, file: &str, size: u64, expected: &str) -> Result<Vec<u8>> {
@@ -96,7 +96,7 @@ impl Agent {
         self.replace_setting("model.json", &encode(&dir)?)?;
         Ok(MODEL)
     }
-    fn embeddings(&self) -> Result<Option<Arc<StaticModel>>> {
+    pub(crate) fn embeddings(&self) -> Result<Option<Arc<StaticModel>>> {
         let setting = self.dir.join("model.json");
         if !setting
             .try_exists()
@@ -141,8 +141,21 @@ impl Agent {
             .map(|m| m.encode_single(&query.to_lowercase()));
         let mut ranked = Vec::new();
         let mut skipped = 0;
-        for (key, item) in self.state()?.items {
-            let Ok(hit) = self.hit(&key, &item) else {
+        let archive = if !query.trim().is_empty() && self.has_index()? {
+            self.candidates(
+                query,
+                vector.as_deref().ok_or("archive requires semantic model")?,
+            )?
+        } else {
+            vec![]
+        };
+        let active = self
+            .state()?
+            .items
+            .into_iter()
+            .map(|(key, item)| self.hit(&key, &item));
+        for found in active.chain(archive.into_iter().map(Ok)) {
+            let Ok(hit) = found else {
                 skipped += 1;
                 continue;
             };

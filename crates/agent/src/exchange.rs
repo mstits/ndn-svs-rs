@@ -1,4 +1,5 @@
 use super::*;
+pub(crate) mod portable;
 use serde_json::{Value, json};
 use svs_v3_lab::{stream, unix};
 
@@ -38,6 +39,8 @@ struct Grant {
     packet_sha256: String,
     issued: u64,
     expires: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    device_signature: Option<String>,
 }
 #[derive(Serialize, Deserialize, Debug, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -78,6 +81,8 @@ struct Checked {
 pub struct Reputation {
     pub worker: String,
     pub checked_jobs: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub portable: Option<portable::PortableHistory>,
     pub skills: BTreeMap<String, SkillHistory>,
     pub verified_inputs: usize,
     pub disputed_inputs: usize,
@@ -225,7 +230,7 @@ impl Agent {
         }
         Ok(())
     }
-    async fn catalog(&self, owner: &str) -> Result<(Card, Receipt)> {
+    pub(crate) async fn catalog(&self, owner: &str) -> Result<(Card, Receipt)> {
         if !self.peer(owner)?.catalog {
             return Err("catalog denied");
         }
@@ -334,6 +339,37 @@ impl Agent {
         Ok(local)
     }
 
+    fn grant_message(&self, g: &Grant) -> Result<Vec<u8>> {
+        encode(&(
+            "ndn-agent/grant/v1",
+            &self.config.root,
+            &g.issuer,
+            &g.worker,
+            hex::encode(self.pin(&g.issuer)?),
+            hex::encode(self.pin(&g.worker)?),
+            &g.skill,
+            &g.job,
+            &g.input,
+            &g.packet_sha256,
+            g.issued,
+            g.expires,
+        ))
+    }
+    fn check_device(&self, g: &Grant) -> Result<()> {
+        let pin = if g.issuer == self.config.name {
+            self.device_pin()?
+        } else {
+            self.peer(&g.issuer)?.device.clone()
+        };
+        match (pin, &g.device_signature) {
+            (Some(pin), Some(signature)) => {
+                device::verify(&pin, &self.grant_message(g)?, signature)
+            }
+            (Some(_), None) => Err("device co-signature required"),
+            (None, Some(_)) => Err("device key not pinned"),
+            (None, None) => Ok(()),
+        }
+    }
     fn grant(&self, worker: &str, skill: &str, job: &str, input: &Hit, t: u64) -> Result<Vec<u8>> {
         if !label(job)
             || !SKILLS.contains(&skill)
@@ -360,7 +396,7 @@ impl Agent {
                 }
                 return Ok(raw);
             }
-            let grant = Grant {
+            let mut grant = Grant {
                 issuer: self.config.name.clone(),
                 worker: worker.into(),
                 skill: skill.into(),
@@ -369,7 +405,9 @@ impl Agent {
                 packet_sha256: input.packet_sha256.clone(),
                 issued: t,
                 expires: t + 120,
+                device_signature: None,
             };
+            grant.device_signature = self.device_sign(&self.grant_message(&grant)?)?;
             let raw = self.seal(&tail, &grant, 1000)?;
             s.jobs.insert(job.into(), hex::encode(&raw));
             Ok(raw)
@@ -398,6 +436,7 @@ impl Agent {
         {
             return Err("invalid grant scope or expiry");
         }
+        self.check_device(&g)?;
         Ok(g)
     }
     fn execute(&self, wire: &[u8], time: u64) -> Result<Vec<u8>> {
@@ -463,18 +502,22 @@ impl Agent {
     }
 
     fn assess(&self, s: &State, job: &str, a: &Assessment) -> Result<Checked> {
+        self.assess_as(s, &self.config.name, job, a)
+    }
+    fn assess_as(&self, s: &State, reviewer: &str, job: &str, a: &Assessment) -> Result<Checked> {
         let raw = hex::decode(s.jobs.get(job).ok_or("missing grant")?).map_err(|_| "bad grant")?;
-        let g: Grant = self.verify(&self.config.name, &format!("grant/{job}"), &raw)?;
-        if g.issuer != self.config.name
+        let g: Grant = self.verify(reviewer, &format!("grant/{job}"), &raw)?;
+        if g.issuer != reviewer
             || g.worker != a.worker
             || g.job != job
-            || !self.peer(&a.worker)?.delegate
+            || (reviewer == self.config.name && !self.peer(&a.worker)?.delegate)
             || g.issued > a.checked_at
             || g.expires <= a.checked_at
             || g.issued.checked_add(120) != Some(g.expires)
         {
             return Err("invalid work record");
         }
+        self.check_device(&g)?;
         let h = self.hit(&g.input, s.items.get(&g.input).ok_or("missing source")?)?;
         if h.author != g.worker
             || h.packet_sha256 != g.packet_sha256
@@ -533,12 +576,13 @@ impl Agent {
     }
 
     pub fn reputation(&self, worker: &str) -> Result<Reputation> {
-        if !self.peer(worker)?.delegate || !self.peer(worker)?.catalog {
+        if !self.peer(worker)?.catalog {
             return Err("worker not authorized");
         }
         let s = self.state()?;
         let mut r = Reputation {
             worker: worker.into(),
+            portable: self.portable_history(&s, worker),
             ..Reputation::default()
         };
         let mut checked = BTreeMap::new();
@@ -598,6 +642,7 @@ impl Agent {
             .ok_or("wrong prefix")?;
         let state = self.state()?;
         match tail.split_once('/') {
+            Some(("directory", challenge)) if id(challenge) => self.directory(tail),
             Some(("card", challenge)) if id(challenge) => {
                 self.seal(tail, &self.card(&state, now()), 1)
             }
@@ -653,6 +698,10 @@ mod tests {
                     delegate: true,
                     accept_jobs: false,
                     auto_topics: vec![],
+                    device: None,
+                    reviews: false,
+                    directory: false,
+                    advertise: false,
                     recipient: None,
                     receive: false,
                 },
@@ -665,6 +714,10 @@ mod tests {
                     delegate: false,
                     accept_jobs: true,
                     auto_topics: vec![],
+                    device: None,
+                    reviews: false,
+                    directory: false,
+                    advertise: false,
                     recipient: None,
                     receive: false,
                 },
@@ -836,6 +889,43 @@ mod tests {
                 assert_eq!((history.verified_inputs, history.disputed_inputs), (0, 1));
             }
         }
+        let audit = p.base.join("auditor");
+        Agent::init(&audit, "auditor", "/test")?;
+        let mut auditor = Agent::open(&audit)?;
+        auditor.config.peers.insert(
+            "a".into(),
+            Peer {
+                public_key: p.buyer.config.public_key.clone(),
+                reviews: true,
+                ..Peer::default()
+            },
+        );
+        auditor.config.peers.insert(
+            "b".into(),
+            Peer {
+                public_key: p.worker.config.public_key.clone(),
+                catalog: true,
+                ..Peer::default()
+            },
+        );
+        let export = p.buyer.export_review("one", 600)?;
+        let bundle = encode(&export)?;
+        let mut changed = export.clone();
+        changed["evidence"]["assessment"]["checked_at"] = json!(t - 1);
+        assert!(auditor.import_review(&encode(&changed)?).is_err());
+        let accepted = auditor.import_review(&bundle)?;
+        assert_eq!(accepted.verified_inputs, 0);
+        assert_eq!(accepted.portable.unwrap().verified_inputs, 1);
+        assert_eq!(
+            auditor.import_review(&bundle)?.portable.unwrap().reviewers,
+            1
+        );
+        let second = p.buyer.export_review("two", 600)?;
+        let counted = auditor.import_review(&encode(&second)?)?.portable.unwrap();
+        assert_eq!((counted.verified_inputs, counted.disputed_inputs), (0, 1));
+        auditor.config.peers.get_mut("a").unwrap().reviews = false;
+        assert_eq!(auditor.reputation("b")?.portable.unwrap().ignored, 2);
+        assert!(auditor.import_review(&bundle).is_err());
         p.buyer.forget(&h.id)?;
         let history = p.buyer.reputation("b")?;
         assert_eq!((history.ignored, history.checked_jobs), (2, 0));

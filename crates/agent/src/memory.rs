@@ -10,9 +10,9 @@ pub(crate) struct Item {
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Note {
-    topic: String,
-    untrusted_text: String,
+pub(crate) struct Note {
+    pub topic: String,
+    pub untrusted_text: String,
 }
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -34,7 +34,7 @@ pub struct Search {
     pub unavailable: Vec<String>,
 }
 impl Note {
-    fn check(&self) -> Result<()> {
+    pub(crate) fn check(&self) -> Result<()> {
         if !valid_topic(&self.topic)
             || self.untrusted_text.trim().is_empty()
             || self.untrusted_text.len() > 3000
@@ -43,7 +43,7 @@ impl Note {
         }
         Ok(())
     }
-    fn digest(&self, prefix: &str) -> Result<String> {
+    pub(crate) fn digest(&self, prefix: &str) -> Result<String> {
         Ok(hash(&encode(&(prefix, self))?))
     }
 }
@@ -92,8 +92,22 @@ impl Agent {
         note.check()?;
         let owner = self.config.name.clone();
         let key = note.digest(&self.prefix(&owner))?;
+        if self.has_index()? {
+            let state = self.state()?;
+            if state.items.len() >= MAX_ITEMS && !state.items.contains_key(&key) {
+                self.archive(&[Entry {
+                    topic: topic.into(),
+                    text: text.into(),
+                }])?;
+                return self.read(&key);
+            }
+        }
         let wire = hex::encode(self.seal(&format!("memory/{key}"), &note, 60000)?);
         self.update(|s| {
+            // Check under the same lock as an archive writer to avoid duplicate stores.
+            if let Some(found) = self.archived(&key)? {
+                return Ok(found);
+            }
             self.hit(
                 &key,
                 s.items.entry(key.clone()).or_insert(Item {
@@ -107,10 +121,17 @@ impl Agent {
     }
     pub fn read(&self, key: &str) -> Result<Hit> {
         let s = self.state()?;
-        self.hit(key, s.items.get(key).ok_or("memory not found")?)
+        if let Some(item) = s.items.get(key) {
+            self.hit(key, item)
+        } else {
+            self.archived(key)?.ok_or("memory not found")
+        }
     }
     /// Local deletion never implies removal of already distributed copies.
     pub fn forget(&self, key: &str) -> Result<()> {
+        if self.has_index()? && !self.state()?.items.contains_key(key) {
+            return self.forget_archived(key);
+        }
         self.update(|s| {
             s.offers.remove(key);
             s.outbox.retain(|_, o| o.key != key);
@@ -118,7 +139,7 @@ impl Agent {
             Ok(())
         })
     }
-    /// Enumerate local citations, including entries outside the first page of matches.
+    /// Enumerate active citations. Archive hits are addressable by URI and found through search.
     pub fn inventory(&self) -> Result<Vec<Hit>> {
         Ok(self
             .state()?

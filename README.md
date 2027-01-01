@@ -52,9 +52,26 @@ fn lookup(dir: &Path) -> ndn_agent::Result<()> {
 }
 ```
 
-**Local memory.** Identical notes under one identity reuse the same content-derived name. A different body creates a new immutable entry. Each read verifies the name, signature and identity. Keyword search prioritizes exact topics and title matches. Results include up to five matches and a count of invalid or untrusted records skipped. Inventory lists all valid entries. `forget DIRECTORY ID` removes a local record and any active listing for it. Previously distributed copies persist.
+**Local memory.** Identical notes under one identity reuse the same content-derived name. A different body creates a new immutable entry. Each read verifies the name, signature and identity. Keyword search prioritizes exact topics and title matches. Results include up to five matches and a count of invalid or untrusted records skipped. Inventory lists all valid active entries. The archive is searchable and directly readable by ID. `forget DIRECTORY ID` removes a local record and any active listing for it. Previously distributed copies persist.
 
-**Automatic context.** Call `Agent::prepare(task)` or `ndn-agent prepare DIRECTORY TASK` before generation. The read-only result includes verified citations, ranking scores, retrieval mode, skipped items and a byte count. The budget is three records and 4,096 bytes of titles and bodies for tasks up to 2,048 bytes. Without a model, preparation uses keyword matching. To enable hybrid ranking, use the [lab installer](https://github.com/mstits/ndn-agent-lab/blob/main/model_assets.py) and run `ndn-agent semantic DIRECTORY MODEL_DIR`. The Rust loader checks three pinned model assets, then uses local Model2Vec vectors alongside keyword hits. Configured profiles fail on a missing or invalid model. Weights are reused within the process. Search recomputes embeddings in memory, sends no queries and stores no index. Authorization and expiry are checked before ranking.
+**Automatic context.** Call `Agent::prepare(task)` or `ndn-agent prepare DIRECTORY TASK` before generation. The read-only result includes verified citations, ranking scores, retrieval mode, skipped items and a byte count. The budget is three records and 4,096 bytes of titles and bodies for tasks up to 2,048 bytes. Without a model, preparation uses keyword matching. To enable hybrid ranking, use the [lab installer](https://github.com/mstits/ndn-agent-lab/blob/main/model_assets.py) and run `ndn-agent semantic DIRECTORY MODEL_DIR`. The Rust loader checks three pinned model assets, then uses local Model2Vec vectors alongside keyword hits. Configured profiles fail on a missing or invalid model. Weights are reused within the process. Search recomputes embeddings for active entries and the highest-ranked archive candidates. Neither query nor embeddings leave the process during preparation. Authorization and expiry are checked before ranking.
+
+### Persistent local archive
+
+The [Rust archive](crates/agent/src/index.rs) is for locally authored memories. Enable semantic search first. The lab installer can perform both steps. With the release binary on your path, run these commands.
+
+```sh
+ndn-agent init-index "$dir"
+printf '%s\n' '{"topic":"Vehicle service","text":"Replace worn automobile tyres at the garage."}' | ndn-agent archive "$dir"
+ndn-agent prepare "$dir" "Where can I get new car tires?"
+ndn-agent index "$dir"
+```
+
+The archive receives newline-delimited JSON on stdin, with one `topic` and one `text` per line. Each transaction commits at most 8,192 records. Retrying the original stream skips duplicates, including notes already in the active vault. After a partial failure, previously committed batches remain. A full active vault routes new local saves to the initialized archive. Imported, listed and privately shared notes stay in the active vault. Archive records are eligible for local search, direct reads and deletion. They cannot be published, delegated or shared from the archive. Empty searches and inventory stay bounded to the active vault.
+
+- SQLite stores each signed Data packet separately. [XChaCha20-Poly1305](https://docs.rs/chacha20poly1305/0.11.0/chacha20poly1305/) protects packets, centroids and vector pages. A profile recipient wraps independent random encryption and HMAC keys. The database exposes sizes, approximate record counts, cluster membership, page activity and equality of keyed title tags. Its contents have no external rollback or completeness guarantee. Preserve the entire profile in a consistent backup while writers are stopped.
+- Each vector has 256 signed 8-bit coordinates. Once there are enough samples, the importer learns 128 centroids from an early sample. The first pass includes unclustered records, exact-title candidates and the 12 nearest clusters. Without an exact title or a strong candidate, search scans the other encrypted pages in parallel. Results are approximate. A shifted topic distribution can increase the cost of fallback or lower recall.
+- Up to 48 vector candidates and 16 exact-title candidates undergo packet verification and full-precision reranking with the active notes. Deletion removes the document and clears its vector slot. Disk pages and learned centroids may remain. The [scale fixture](https://github.com/mstits/ndn-agent-lab/blob/main/scale_trial.py) includes forced process boundaries, a duplicate retry, direct citation checks and deletion.
 
 **Trust and discovery.** Initialize each profile separately. Keep the generated name, root, key and private directory. Exchange public pins through a trusted channel. An operator can edit `agent.json` to add the following fields to a reviewer. Both parties must use the same root, with forwarder routes to each serving agent. Reopen Rust handles after a policy edit. The service and language adapters reload on each request.
 
@@ -74,11 +91,33 @@ fn lookup(dir: &Path) -> ndn_agent::Result<()> {
 
 On the analyst side, set its own socket, `publish` to true, `capabilities` to `["latency-review", "word-count"]` and add a `reviewer` peer with its own public pin and `accept_jobs` set to true. Start `ndn-agent serve DIRECTORY` and route its prefix through NDNd. [The working example](https://github.com/mstits/ndn-agent-lab/blob/main/agent_trial.py) provisions two isolated forwarders. Directory Interests carry a fresh random challenge. The response must match the exact name, expected public key and time window. Synchronize clocks to within ten seconds. Each side can trust up to twelve peers.
 
+### Autonomous discovery
+
+`ndn-agent find DIRECTORY SKILL` searches approved peers and signed directories. Use `ndn-agent scout DIRECTORY SKILL 15` to refresh every 15 seconds, print the first result and emit subsequent changes as JSON lines. Each cycle reloads the operator policy. Use `word-count` or `latency-review`. Python and Node expose `find(skill)`.
+
+A directory operator sets `advertise` to true on each peer whose alias and public signing pin may be disclosed. A reader independently pins the directory agent and sets `directory` to true on that peer. Interests use fresh challenges under the directory prefix and then the individual service prefixes. The skill filter stays local. Forwarder routes to both prefixes are required. The implementation follows one hop and probes up to 12 additional candidates. A conflicting referral is excluded. Local pins take precedence. A referral never edits peer configuration. The returned `via` and `can_delegate` fields distinguish a referral from operator-approved delegation. Signed statements can still contain inaccurate capability claims.
+
 **Free exchange.** The operator runs `ndn-agent publish DIRECTORY ID SECONDS` to list one local item for up to 24 hours and `withdraw DIRECTORY ID` to stop listing it. This lab uses a single free attribution policy, `free-attribution-v1`. A reader retains the source author, exact URI and digest with any use. The consumer checks a signed offer and the original Data, then saves both for historical recall. Withdrawal blocks new acquisition through this workflow. Removing the publisher pin excludes prior imports from subsequent reads. Listing names, topic titles and published text can be visible to other network participants. Only share data suitable for that exposure. There is no payment, licensing enforcement or global registry.
 
 **Scoped jobs.** `delegate DIRECTORY WORKER SKILL ID JOB` signs a 120-second grant binding the worker, operation, previously acquired memory and packet digest. The Interest carries this grant in its application parameters. The worker independently validates the signer, grant, active listing and capability. It can count words or classify three synthetic latency readings in milliseconds against a 100 ms threshold. It records the signed response before answering. Identical retries reuse that response. Never reuse a job label for another request. The operations cannot run scripts, spend money or act on private notes.
 
 **Local work history.** `ndn-agent reputation DIRECTORY WORKER` revalidates the signed source, listing, grant and response against current pins and checks the answer independently. Counts are grouped by skill and distinct input text. Repeating a job or renaming the same input adds no credit. A signed, correctly scoped disagreement is recorded as a dispute and returned as an error. A dispute takes precedence for the same input. Missing evidence becomes ignored. Invalid signatures and network failures add no rating. This is evidence for two deterministic operations only. It grants no permission and makes no claims about other agents or capabilities. An operator can export signed material for one job with `proof DIRECTORY JOB`. The export includes the published input and listing.
+
+### Hardware identity and portable work evidence
+
+On a supported Mac, run `ndn-agent device-init DIRECTORY` and distribute the resulting P-256 public pin through a trusted channel. Repeating enrollment signs a fresh possession challenge with the existing reference. Set `device` on the corresponding issuer peer at workers and independent verifiers. Each new grant binds both agents' Ed25519 pins, root, operation, input, job and time window in a second signature using [Apple Secure Enclave](https://developer.apple.com/documentation/cryptokit/secureenclave/p256/signing/privatekey). Rust verifies the signature on both macOS and Linux. The small [Swift bridge](crates/agent/src/Device.swift) requires Apple developer tools.
+
+This is a device co-signature for job grants. Existing Ed25519 packet keys and the local vault remain separate software identities. The public signature demonstrates possession of the pinned key. A remote verifier needs a trusted enrollment process to know its hardware origin. Keep the owner-only device reference on the original Mac. Any process with access to that profile and the device may request signatures. There is no per-job biometric confirmation. If an issuer pin is configured, missing or invalid co-signatures fail. Coordinate enrollment across workers and reviewers before restarting work. Older unsigned grant evidence will no longer satisfy a new device requirement.
+
+```sh
+ndn-agent export-review "$reviewer" sample-1 600 > review.json
+ndn-agent import-review "$auditor" < review.json
+ndn-agent reputation "$auditor" analyst
+```
+
+An operator transfers the review file separately. It contains the original listed input, receipt, grant, signed result and a signed digest binding the bundle and expiry. The receiver pins both identities in the same root, enables `reviews` for the reviewer and `catalog` for the worker. Delegation permission is unnecessary. The [verifier](crates/agent/src/exchange/portable.rs) checks the signatures and recomputes the job. This proves a particular bounded computation. Review selection, clock accuracy and underlying observations still require judgment.
+
+Local counts and `portable` counts remain separate. Distinct input text counts once per skill across reviewers, with disputes taking precedence. Import rejects altered evidence, conflicting active reviewer/job pairs and invalid time windows. Counts are checked again against current permissions on each read. The store allows 128 active reviews, up to 128 KiB per bundle, with lifetimes up to 30 days.
 
 **Encrypted sharing.** Configure a shared root, pinned signing identities and a route to the sender as above. Catalog and publication rights are unnecessary. For an analyst sending to a reviewer, use these steps.
 
@@ -89,7 +128,7 @@ On the analyst side, set its own socket, `publish` to true, `capabilities` to `[
 
 **Vault and limits.** Fresh profiles use [age](https://docs.rs/age/0.13.0/age/) recipient encryption for `state.age`. The owner-only `vault.agekey` is separate from `signing.seed` and also decrypts incoming transfers. Both files live beside the encrypted state. Protect the whole directory, local policy and backups. An attacker with the full profile can read it. The configuration, aliases and model path are plaintext. For an older profile run `ndn-agent protect DIRECTORY` before writing. The migration compares the recovered state before removing the old file. It cannot sanitize backups or snapshots.
 
-The store uses file locking, file sync and atomic replacement. It supports 256 memories, 12 concurrent offers, 64 pending transfers lasting at most 24 hours, 256 outgoing job labels and 512 results within a 16 MiB clear state limit. Packets remain subject to the 8,800-byte wire limit. There is no external rollback protection, automated key rotation or credential distribution for this profile. The rotating certificate peer below is a separate experiment.
+The active vault uses file locking, file sync and atomic replacement. It supports 256 memories, 12 concurrent offers, 64 pending transfers lasting at most 24 hours, 256 outgoing job labels and 512 results within a 16 MiB clear state limit. Packets remain subject to the 8,800-byte wire limit. There is no external rollback protection, automated key rotation or credential distribution for this profile. The rotating certificate peer below is a separate experiment.
 
 ## Continuous native peer
 

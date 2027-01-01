@@ -1,7 +1,10 @@
 //! Operator CLI. Private note bodies arrive on stdin, never on the command line.
 use ndn_agent::Agent;
 use serde::Serialize;
-use std::{io::Read, path::Path};
+use std::{
+    io::{BufRead, Read},
+    path::Path,
+};
 fn emit(value: impl Serialize) -> Result<(), Box<dyn std::error::Error>> {
     println!("{}", serde_json::to_string(&value)?);
     Ok(())
@@ -22,6 +25,34 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             std::io::stdin().take(3001).read_to_string(&mut body)?;
             emit(agent.remember(topic, &body)?)
         }
+        ("device-init", []) => emit(agent.enroll_device()?),
+        ("device-pin", []) => emit(agent.device_pin()?),
+        ("init-index", []) => emit(agent.init_index()?),
+        ("index", []) => emit(agent.index_stats()?),
+        ("archive", []) => {
+            let mut input = std::io::stdin().lock();
+            let mut batch = Vec::new();
+            let mut added = 0;
+            let mut line = Vec::new();
+            loop {
+                line.clear();
+                let size = input.by_ref().take(32769).read_until(b'\n', &mut line)?;
+                if size > 32768 {
+                    return Err("entry too large".into());
+                }
+                if size > 0 {
+                    batch.push(serde_json::from_slice(&line)?);
+                }
+                if batch.len() == 8192 || size == 0 && !batch.is_empty() {
+                    added += agent.archive(&batch)?;
+                    batch.clear();
+                }
+                if size == 0 {
+                    break;
+                }
+            }
+            emit(serde_json::json!({"added":added,"index":agent.index_stats()?}))
+        }
         ("semantic", [dir]) => emit(agent.enable_semantic(Path::new(dir))?),
         ("prepare", [task]) => emit(agent.prepare(task)?),
         ("protect", []) => Ok(agent.protect()?),
@@ -36,9 +67,37 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ("forget", [id]) => Ok(agent.forget(id)?),
         ("withdraw", [id]) => Ok(agent.withdraw(id)?),
         ("serve", []) => Ok(agent.serve().await?),
+        ("export-review", [job, ttl]) => emit(agent.export_review(job, ttl.parse()?)?),
+        ("import-review", []) => {
+            let mut raw = Vec::new();
+            std::io::stdin().take(131073).read_to_end(&mut raw)?;
+            emit(agent.import_review(&raw)?)
+        }
         ("proof", [job]) => emit(agent.proof(job)?),
         ("result-count", []) => emit(agent.result_count()?),
         ("reputation", [worker]) => emit(agent.reputation(worker)?),
+        ("find", [skill]) => emit(agent.find(skill).await?),
+        ("scout", [skill, interval]) => {
+            let seconds: u64 = interval.parse()?;
+            if !(5..=3600).contains(&seconds) {
+                return Err("expected 5 to 3600 seconds".into());
+            }
+            let mut previous = None;
+            loop {
+                let found = Agent::open(Path::new(home))?.find(skill).await?;
+                let mut key = serde_json::to_value(&found)?;
+                for row in key["services"].as_array_mut().ok_or("invalid discovery")? {
+                    row.as_object_mut()
+                        .ok_or("invalid service")?
+                        .remove("checked_at");
+                }
+                if previous.as_ref() != Some(&key) {
+                    emit(found)?;
+                    previous = Some(key);
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(seconds)).await;
+            }
+        }
         ("discover", []) => emit(agent.discover().await?),
         ("acquire", [owner, id]) => emit(agent.acquire(owner, id).await?),
         ("delegate", [owner, skill, id, job]) => emit(agent.delegate(owner, skill, id, job).await?),

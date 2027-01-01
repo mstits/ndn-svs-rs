@@ -32,7 +32,18 @@ export interface Outcome {
 export interface Context {
   mode: string; evidence: Memory[]; scores: Record<string, number>; skipped: number; text_bytes: number;
 }
+export interface SkillHistory {
+  verified_inputs: number; disputed_inputs: number;
+}
+export interface PortableHistory extends SkillHistory {
+  skills: Partial<Record<Capability, SkillHistory>>; reviewers: number; ignored: number;
+}
+export interface Service {
+  agent: string; public_key: string; capability: Capability; via: string | null;
+  can_delegate: boolean; checked_at: number;
+}
 export interface Reputation {
+  portable?: PortableHistory;
   skills: Partial<Record<Capability, { verified_inputs: number; disputed_inputs: number }>>;
   worker: string; checked_jobs: number; verified_inputs: number; disputed_inputs: number; ignored: number;
 }
@@ -45,6 +56,9 @@ export class Agent {
   reputation(agent: string): Promise<Reputation>;
   receive(agent: string, handle: string): Promise<Memory>;
   context(query: string): Promise<Search>;
+  find(skill: Capability): Promise<{services: Service[]; unavailable: string[]; conflicts: string[]}>;
+  archive(entries: {topic: string; text: string}[]): Promise<number>;
+  indexStats(): Promise<{records: number; pages: number; bytes: number; clusters: number}>;
   discover(): Promise<{agents: Record<string, Card>; unavailable: string[]}>;
   acquire(agent: string, id: string): Promise<Memory>;
   delegate(agent: string, skill: Capability, id: string, job: string): Promise<Outcome>;

@@ -250,6 +250,27 @@ impl Agent {
         ))
     }
     #[napi]
+    pub async fn find(&self, skill: String) -> Result<serde_json::Value> {
+        Ok(serde_json::json!(
+            self.open()?
+                .find(&skill)
+                .await
+                .map_err(Error::from_reason)?
+        ))
+    }
+    #[napi]
+    pub async fn index_stats(&self) -> Result<serde_json::Value> {
+        Ok(serde_json::json!(
+            self.open()?.index_stats().map_err(Error::from_reason)?
+        ))
+    }
+    #[napi]
+    pub async fn archive(&self, entries: serde_json::Value) -> Result<u32> {
+        let batch: Vec<ndn_agent::Entry> = serde_json::from_value(entries)
+            .map_err(|_| Error::from_reason("expected {topic,text} records"))?;
+        Ok(self.open()?.archive(&batch).map_err(Error::from_reason)? as u32)
+    }
+    #[napi]
     pub async fn discover(&self) -> Result<serde_json::Value> {
         self.open()?.discover().await.map_err(Error::from_reason)
     }

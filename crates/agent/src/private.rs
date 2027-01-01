@@ -37,7 +37,7 @@ pub(super) struct Envelope {
     packet: String,
 }
 
-fn identity(dir: &Path) -> Result<Identity> {
+pub(crate) fn identity(dir: &Path) -> Result<Identity> {
     let path = dir.join("vault.agekey");
     let meta = fs::symlink_metadata(&path).map_err(|_| "vault identity missing")?;
     if !meta.is_file() || meta.len() > 512 || meta.permissions().mode() & 0o077 != 0 {

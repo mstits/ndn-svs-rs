@@ -232,6 +232,27 @@ impl Agent {
             ndn_agent::Agent::open(&self.home)?.context(query).await
         })
     }
+    fn find(&self, py: Python<'_>, skill: &str) -> PyResult<Py<PyAny>> {
+        self.invoke(py, async {
+            ndn_agent::Agent::open(&self.home)?.find(skill).await
+        })
+    }
+    fn index_stats(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        self.invoke(py, async {
+            ndn_agent::Agent::open(&self.home)?.index_stats()
+        })
+    }
+    fn archive(
+        &self,
+        py: Python<'_>,
+        entries: Vec<std::collections::BTreeMap<String, String>>,
+    ) -> PyResult<Py<PyAny>> {
+        self.invoke(py, async move {
+            let records: Vec<ndn_agent::Entry> = serde_json::from_value(serde_json::json!(entries))
+                .map_err(|_| "expected {topic,text} records")?;
+            ndn_agent::Agent::open(&self.home)?.archive(&records)
+        })
+    }
     fn discover(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         self.invoke(py, async {
             ndn_agent::Agent::open(&self.home)?.discover().await

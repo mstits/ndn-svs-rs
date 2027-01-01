@@ -1,9 +1,15 @@
 //! Small private memory vault and opt-in NDN exchange. The host owns the
 //! directory, policy and signing key. No query or raw tool input is broadcast.
+mod device;
+mod discovery;
+pub use discovery::{Discoveries, Service};
 mod exchange;
+mod index;
+pub use index::{Entry, IndexStats};
 mod memory;
 mod private;
 mod semantic;
+pub use exchange::portable::PortableHistory;
 pub use exchange::{Card, Offer, Outcome, Reputation, SkillHistory};
 pub use memory::{Hit, Search};
 pub use semantic::Context;
@@ -25,12 +31,20 @@ const MAX_FILE: u64 = 16 * 1024 * 1024;
 const TERMS: &str = "free-attribution-v1";
 const SKILLS: [&str; 2] = ["latency-review", "word-count"];
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(deny_unknown_fields)]
 pub struct Peer {
     pub public_key: String,
     #[serde(default)]
     pub catalog: bool,
+    #[serde(default)]
+    pub device: Option<String>,
+    #[serde(default)]
+    pub reviews: bool,
+    #[serde(default)]
+    pub directory: bool,
+    #[serde(default)]
+    pub advertise: bool,
     #[serde(default)]
     pub recipient: Option<String>,
     #[serde(default)]
@@ -67,6 +81,8 @@ struct State {
     results: BTreeMap<String, String>,
     #[serde(default)]
     assessments: BTreeMap<String, exchange::Assessment>,
+    #[serde(default)]
+    reviews: BTreeMap<String, exchange::portable::Bundle>,
     #[serde(default)]
     outbox: BTreeMap<String, private::Outgoing>,
 }
@@ -154,6 +170,7 @@ impl Config {
                 || n == &self.name
                 || !id(&p.public_key)
                 || !pins.insert(&p.public_key)
+                || p.device.as_deref().is_some_and(|d| device::key(d).is_err())
                 || p.recipient
                     .as_deref()
                     .is_some_and(|k| k.parse::<age::pq::Recipient>().is_err())
