@@ -236,7 +236,7 @@ impl Agent {
         }
         let challenge = nonce()?;
         let name = generic_name(&format!("{}/card/{challenge}", self.prefix(owner)))?;
-        let wire = unix::fetch_wire(self.socket()?, &name).await?;
+        let wire = self.fetch_peer(owner, &name).await?;
         let r = Receipt {
             nonce: challenge,
             wire: hex::encode(wire),
@@ -281,7 +281,7 @@ impl Agent {
             return Err("invalid listing id");
         }
         let name = generic_name(&format!("{}/memory/{key}", self.prefix(owner)))?;
-        let wire = unix::fetch_wire(self.socket()?, &name).await?;
+        let wire = self.fetch_peer(owner, &name).await?;
         receipt.time = now();
         let item = memory::Item {
             owner: owner.into(),
@@ -497,7 +497,7 @@ impl Agent {
         let raw = self.grant(worker, skill, job, &hit, now())?;
         let prefix = self.prefix(worker);
         let request = stream::announcement(&generic_name(&format!("{prefix}/run"))?, &raw)?;
-        let wire = unix::exchange_wire(self.socket()?, &request).await?;
+        let wire = self.call_peer(worker, &request).await?;
         Self::open(&self.dir)?.record(worker, job, &wire, now())
     }
 
@@ -632,10 +632,34 @@ impl Agent {
     pub fn result_count(&self) -> Result<usize> {
         Ok(self.state()?.results.len())
     }
+    #[cfg(test)]
     fn answer(&self, wire: &[u8]) -> Result<Vec<u8>> {
+        self.application(wire, None)
+    }
+    pub(crate) fn application(&self, wire: &[u8], authenticated: Option<&str>) -> Result<Vec<u8>> {
         let Some(name) = packet::exact_interest_name(wire) else {
             let prefix = generic_name(&format!("{}/search", self.prefix(&self.config.name)))?;
-            if let Ok(raw) = stream::parameters(wire, &prefix) {
+            let (raw, search) = match stream::parameters(wire, &prefix) {
+                Ok(data) => (data, true),
+                Err(_) => (
+                    stream::parameters(
+                        wire,
+                        &generic_name(&format!("{}/run", self.prefix(&self.config.name)))?,
+                    )?,
+                    false,
+                ),
+            };
+            let (name, _) = stream::hints(&raw)?;
+            let uri = packet::generic_uri(&name)?;
+            let (issuer, _) = uri
+                .strip_prefix(&format!("{}/", self.config.root))
+                .and_then(|s| s.split_once('/'))
+                .ok_or("invalid issuer")?;
+            let expected = self.peer(issuer)?.ml_dsa_root.as_ref().map(|_| issuer);
+            if authenticated != expected {
+                return Err("ML-DSA-87 issuer policy mismatch");
+            }
+            if search {
                 return self.answer_search(wire, &raw);
             }
             return self.execute(wire, now());
@@ -664,11 +688,12 @@ impl Agent {
             .map_err(|_| "cannot connect to forwarder")?;
         println!("ready");
         std::io::stdout().flush().map_err(|_| "no controller")?;
+        let mut proofs = auth::Proofs::default();
         loop {
             let (wire, token) = unix::read_frame(&mut face).await?;
             // Reopen for each Interest so revoking an issuer does not need a restart.
             let current = Self::open(&self.dir)?;
-            if let Ok(data) = current.answer(&wire) {
+            if let Ok(data) = current.respond(&wire, &mut proofs) {
                 unix::reply(&mut face, token, &data).await?;
             }
         }

@@ -128,6 +128,19 @@ Local counts and `portable` counts remain separate. Distinct input text counts o
 3. On the reviewer run `ndn-agent receive REVIEWER_DIR analyst HANDLE`. The receiver checks the outer Data signature, decrypts the recipient-bound envelope and verifies the inner signed memory. The signed ciphertext uses `ROOT/analyst/sealed/HANDLE`. The network can observe the sender prefix, opaque handle, size and timing. The title, original ID and text remain inside the encrypted envelope.
 4. Run `ndn-agent unshare ANALYST_DIR HANDLE` to stop serving it. Previously cached packets and recipient copies may persist. The profile checks expiry and sender access on subsequent reads. A recipient who saved the plaintext can retain it. Authorized local clients, including MCP, see decrypted data. Imported private notes are ineligible for relisting, forwarding through share or delegation.
 
+### Pin live peer authentication
+
+A profile can require ML-DSA-87 in addition to the Ed25519 Data signature. This is an experimental NDN application protocol. It needs bilateral enrollment. The [public MIT review package](https://github.com/mstits/ndn-agent-security-review) includes runnable tests, the transcript format and review scope.
+
+1. Create each offline profile first. To use a Secure Enclave signing root, select hardware vault protection **before** the first enrollment. The default vault uses a software root. Rewrapping an existing vault preserves an existing root.
+2. Run `ndn-agent auth-init DIRECTORY` at each end. Record the public `root_pin`, the Ed25519 `public_key` from the profile and the recipient returned by `ndn-agent recipient DIRECTORY` for encrypted operations. Verify these independently with the other operator.
+3. Put the other party's entire public `root_pin` in its existing `peers[alias].ml_dsa_root` entry in `agent.json`. Keep the expected `public_key`, any `recipient` and the minimum operation permissions. Make the reciprocal change at the other end. Never exchange the profile directory. Enrollment alone grants no operations.
+4. Run `ndn-agent auth-status DIRECTORY`. Compare the signing root and generation. Start the service and check both peers with an authorized read. Treat a missing proof or an unavailable peer as incomplete delivery.
+
+The default leaf lifetime is one day. An optional first-enrollment parameter in seconds ranges from 5 to 2,592,000. On the first signing operation or status check at or after expiry, the profile issues a new leaf. `ndn-agent auth-rotate DIRECTORY` forces an early renewal. The root pin remains stable. Peers remember the highest accepted generation across process restarts. A forced rotation takes effect at another peer when it accepts the new certificate. Rotate roots or remove permissions through a coordinated policy update.
+
+For pinned outbound calls the agent exchanges certificates, sends the signed inner Interest and retrieves a detached proof before returning the response. Search and job handlers enforce the pinned caller's identity. Public Data remains readable by ordinary clients. Unpinned peers use the legacy path. Neither ordinary Data nor portable work history acquires a durable ML-DSA signature from a live exchange. See the [security model](SECURITY.md) before deployment.
+
 ### Federated search
 
 Each owner builds an independent index of records explicitly contributed to approved readers. A requester sends an encrypted query to each configured peer in parallel, verifies the returned signed packets, then ranks the results with local evidence. No central vector service or database copy is involved. This is query-time federation. Disconnected peers require a new query after reconnection.

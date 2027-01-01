@@ -3,7 +3,6 @@
 use super::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use protection::{NewKey, Recipient, STATE, TRANSFER, identity};
-use svs_v3_lab::unix;
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Outgoing {
@@ -289,8 +288,7 @@ impl Agent {
             return Err("encrypted import denied");
         }
         let name = generic_name(&format!("{}/sealed/{handle}", self.prefix(from)))?;
-        let socket = self.config.socket.as_deref().ok_or("offline")?;
-        let wire = unix::fetch_wire(socket, &name).await?;
+        let wire = self.fetch_peer(from, &name).await?;
         Self::open(&self.dir)?.import(from, handle, &wire)
     }
 }

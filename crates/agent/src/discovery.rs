@@ -1,7 +1,6 @@
 //! A signed, one-hop service directory. Referrals are observations only.
 //! The capability filter stays local. Finding a service cannot grant authority.
 use super::*;
-use svs_v3_lab::unix;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -52,12 +51,12 @@ impl Agent {
     async fn referrals(&self, name: &str) -> Result<BTreeMap<String, String>> {
         let challenge = hex::encode(random()?.as_ref());
         let tail = format!("directory/{challenge}");
-        let socket = self.config.socket.as_deref().ok_or("offline")?;
-        let wire = unix::fetch_wire(
-            socket,
-            &generic_name(&format!("{}/{tail}", self.prefix(name)))?,
-        )
-        .await?;
+        let wire = self
+            .fetch_peer(
+                name,
+                &generic_name(&format!("{}/{tail}", self.prefix(name)))?,
+            )
+            .await?;
         let d: Directory = self.verify(name, &tail, &wire)?;
         if now().abs_diff(d.issued) > 10
             || d.names.len() > 12

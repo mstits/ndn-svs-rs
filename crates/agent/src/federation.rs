@@ -2,7 +2,7 @@
 //! The requester checks each signed note and computes its own scores.
 use super::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
-use svs_v3_lab::{stream, unix};
+use svs_v3_lab::stream;
 
 #[derive(Serialize, Debug)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -93,6 +93,7 @@ impl Agent {
         let peer = self.search_peer(name, serving)?;
         let latest = current.search_peer(name, serving)?;
         if peer.public_key != latest.public_key
+            || peer.ml_dsa_root != latest.ml_dsa_root
             || peer.recipient != latest.recipient
             || self.prefix(&self.config.name) != current.prefix(&current.config.name)
         {
@@ -243,7 +244,7 @@ impl Agent {
     pub async fn federated(&self, query: &str) -> Result<Federated> {
         check_query(query)?;
         let local = self.prepare(query)?;
-        let socket = self.config.socket.as_ref().ok_or("no search forwarder")?;
+        self.config.socket.as_ref().ok_or("no search forwarder")?;
         let mut tasks = tokio::task::JoinSet::new();
         let mut unavailable = std::collections::BTreeSet::new();
         for (name, policy) in &self.config.peers {
@@ -254,15 +255,13 @@ impl Agent {
             let challenge = hex::encode(random()?.as_ref());
             let request = self.request(name, query, &challenge)?;
             let owner = name.clone();
-            let path = socket.clone();
+            let agent = Self::open(&self.dir)?;
+            if policy.ml_dsa_root != agent.search_peer(name, false)?.ml_dsa_root {
+                return Err("authentication policy changed");
+            }
             unavailable.insert(name.clone());
             tasks.spawn(async move {
-                let reply = unix::exchange_wire_with_timeout(
-                    &path,
-                    &request,
-                    std::time::Duration::from_millis(4250),
-                )
-                .await;
+                let reply = agent.call_peer(&owner, &request).await;
                 (owner, request, reply, challenge)
             });
         }
@@ -372,6 +371,18 @@ mod tests {
             buyer
                 .verify_reply("b", &request, &sign(&reply)?, &challenge)
                 .is_err()
+        );
+        let root_pin = buyer.auth_init(None)?.root_pin;
+        right.peers.get_mut("a").unwrap().ml_dsa_root = Some(root_pin);
+        fs::write(b.join("agent.json"), encode(&right)?).unwrap();
+        let pinned = Agent::open(&b)?;
+        assert_eq!(
+            pinned.application(&request, None),
+            Err("ML-DSA-87 issuer policy mismatch")
+        );
+        assert_eq!(
+            pinned.application(&request, Some("b")),
+            Err("ML-DSA-87 issuer policy mismatch")
         );
         left.peers.clear();
         fs::write(a.join("agent.json"), encode(&left)?).unwrap();

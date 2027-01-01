@@ -132,6 +132,9 @@ fn hardware_key(key: &[u8]) -> Result<Vec<u8>> {
     }
     Ok(bytes)
 }
+pub(super) fn hardware(dir: &Path) -> Result<bool> {
+    Ok(read(dir)?.starts_with(HARDWARE))
+}
 pub(super) fn identity(dir: &Path) -> Result<Identity> {
     decode_key(&read(dir)?)
 }

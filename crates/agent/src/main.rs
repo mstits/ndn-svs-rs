@@ -33,6 +33,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ("upgrade" | "upgrade-hardware", [target]) => {
             emit(agent.upgrade(Path::new(target), cmd == "upgrade-hardware")?)
         }
+        ("auth-init", []) => emit(agent.auth_init(None)?),
+        ("auth-init", [ttl]) => emit(agent.auth_init(Some(ttl.parse()?))?),
+        ("auth-status", []) => emit(agent.auth_status()?),
+        ("auth-rotate", []) => emit(agent.rotate_auth()?),
         ("vault-status", []) => emit(agent.vault_status()?),
         ("vault-lock", []) => emit(agent.lock_vault()?),
         ("device-init", []) => emit(agent.enroll_device()?),

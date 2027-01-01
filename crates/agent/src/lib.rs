@@ -1,5 +1,7 @@
 //! Small private memory vault and opt-in NDN exchange. The host owns the
 //! directory, policy and signing key. No query or raw tool input is broadcast.
+mod auth;
+pub use auth::AuthStatus;
 mod device;
 mod discovery;
 pub use discovery::{Discoveries, Service};
@@ -43,6 +45,9 @@ pub struct Peer {
     pub catalog: bool,
     #[serde(default)]
     pub device: Option<String>,
+    /// Require a pinned ML-DSA-87 root for authenticated agent calls.
+    #[serde(default)]
+    pub ml_dsa_root: Option<String>,
     #[serde(default)]
     pub reviews: bool,
     #[serde(default)]
@@ -181,6 +186,9 @@ impl Config {
                 || n == &self.name
                 || !id(&p.public_key)
                 || !pins.insert(&p.public_key)
+                || p.ml_dsa_root
+                    .as_deref()
+                    .is_some_and(|pin| auth::parse_pin(pin).is_err())
                 || p.device.as_deref().is_some_and(|d| device::key(d).is_err())
                 || p.recipient
                     .as_deref()
