@@ -19,12 +19,13 @@ pub(super) fn create(tx: &Connection) -> Result<()> {
     .map_err(|_| ERROR)
 }
 
-fn words(text: &str) -> impl Iterator<Item = String> + '_ {
+fn words(text: &str, query: bool) -> impl Iterator<Item = String> + '_ {
     let stemmer = Stemmer::create(Algorithm::English);
     text.split(|ch: char| !ch.is_alphanumeric())
         .filter(|s| !s.is_empty())
-        .map(move |s| {
-            let lower = s.to_lowercase();
+        .map(str::to_lowercase)
+        .filter(move |word| !query || !semantic::is_noise(word))
+        .map(move |lower| {
             if lower.bytes().all(|b| b.is_ascii_alphabetic()) {
                 stemmer.stem(&lower).into_owned()
             } else {
@@ -34,7 +35,7 @@ fn words(text: &str) -> impl Iterator<Item = String> + '_ {
 }
 
 fn tokens(topic: &str, text: &str) -> impl Iterator<Item = String> {
-    words(topic).chain(words(text))
+    words(topic, false).chain(words(text, false))
 }
 
 #[derive(Default)]
@@ -61,7 +62,7 @@ fn unpack(k: &Keys, tag: &Tag, block: i64, data: &[u8]) -> Result<Vec<[u16; 3]>>
     }
     let mut rows = Vec::with_capacity(plain.len() / ROW);
     let mut prev = None;
-    for r in plain.chunks_exact(ROW) {
+    for r in plain.as_chunks::<ROW>().0 {
         let [slot, tf, len] = [0, 2, 4].map(|i| u16::from_be_bytes([r[i], r[i + 1]]));
         if i64::from(slot) >= BLOCK || tf == 0 || tf > len || prev.is_some_and(|old| old >= slot) {
             return Err(ERROR);
@@ -184,7 +185,7 @@ impl Query {
         let mut scores = HashMap::<i64, f32>::new();
         let mut remaining = MAX_POSTINGS;
         let mut seen = BTreeSet::new();
-        let ordered: Vec<_> = words(query).collect();
+        let ordered: Vec<_> = words(query, true).collect();
         for term in &ordered {
             if !seen.insert(term) {
                 continue;
@@ -221,6 +222,11 @@ impl Query {
             }
             plan.total += weight;
             plan.weights.insert(term.clone(), weight);
+        }
+        // A broad, isolated match can overwhelm a paraphrase when most of
+        // the task is absent from a repetitive corpus. Keep specific identifiers.
+        if plan.weights.len() == 1 && seen.len() > 2 && plan.total < 100_f32.ln() {
+            return Ok(Self::default());
         }
         plan.ordered = ordered
             .into_iter()
@@ -308,6 +314,37 @@ mod tests {
         slots.clear();
         Query::candidates(&conn, &k, "compressors", &mut slots)?;
         assert_eq!(slots, BTreeSet::from([BLOCK - 1, BLOCK + 1]));
+        Ok(())
+    }
+
+    #[test]
+    fn rare_function_words_and_isolated_common_terms_do_not_nominate_records() -> Result<()> {
+        let conn = Connection::open_in_memory().unwrap();
+        let k = keys();
+        create(&conn)?;
+        conn.execute_batch(
+            "CREATE TABLE docs(slot INTEGER PRIMARY KEY);
+            WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ids WHERE n<300)
+            INSERT INTO docs SELECT n FROM ids;",
+        )
+        .unwrap();
+        let mut batch = Batch::default();
+        batch.add(&k, 1, "Archive", "Keep a copy of reports.");
+        for slot in 2..=30 {
+            batch.add(&k, slot, "Status", "checked instruments");
+        }
+        batch.apply(&conn, &k, false)?;
+        let mut slots = BTreeSet::new();
+        for task in [
+            "Reserve a ticket",
+            "Explain the rules of chess",
+            "Check the boat ropes",
+        ] {
+            let query = Query::candidates(&conn, &k, task, &mut slots)?;
+            assert!(slots.is_empty() && query.weights.is_empty());
+        }
+        Query::candidates(&conn, &k, "Archive", &mut slots)?;
+        assert_eq!(slots, BTreeSet::from([1]));
         Ok(())
     }
 

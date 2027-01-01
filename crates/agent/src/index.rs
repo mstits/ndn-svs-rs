@@ -188,9 +188,9 @@ fn centers(conn: &Connection, k: &Keys) -> Result<Vec<Vector>> {
         return Err(ERROR);
     }
     Ok(bytemuck::cast_slice::<u8, i8>(&data)
-        .chunks_exact(WIDTH)
-        .map(|c| c.try_into().expect("fixed dimension"))
-        .collect())
+        .as_chunks::<WIDTH>()
+        .0
+        .to_vec())
 }
 
 fn page_aad(page: i64, bucket: i64, used: usize) -> String {
@@ -243,7 +243,9 @@ fn scan(pages: &mut Vec<CipherPage>, k: &Keys, v: &Vector, best: &mut Best) -> R
                     .filter(|n| *n > 0)
                     .ok_or(ERROR)?;
                 for (n, x) in bytemuck::cast_slice::<u8, i8>(&bytes)
-                    .chunks_exact(WIDTH)
+                    .as_chunks::<WIDTH>()
+                    .0
+                    .iter()
                     .enumerate()
                 {
                     let d = dot(v, x);
@@ -457,10 +459,8 @@ impl Agent {
                         row.get::<_, u32>(1).map_err(|_| ERROR)? as usize,
                         &row.get::<_, Vec<u8>>(2).map_err(|_| ERROR)?,
                     )?;
-                    sample.extend(
-                        bytemuck::cast_slice::<u8, i8>(&v)
-                            .chunks_exact(WIDTH)
-                            .map(|s| Vector::try_from(s).expect("fixed dimension")),
+                    sample.extend_from_slice(
+                        bytemuck::cast_slice::<u8, i8>(&v).as_chunks::<WIDTH>().0,
                     );
                     if sample.len() >= 4096 {
                         break;

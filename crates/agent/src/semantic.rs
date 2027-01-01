@@ -69,6 +69,16 @@ pub struct Context {
     pub text_bytes: usize,
 }
 
+pub(crate) fn is_noise(word: &str) -> bool {
+    const NOISE: &[&str] = &[
+        "a", "an", "the", "to", "of", "this", "that", "was", "is", "for", "it", "do", "did",
+        "what", "where", "which", "my", "we", "i", "our", "and", "before", "how", "can", "on",
+        "in", "please", "are", "about", "find", "me", "with", "should", "could", "you", "last",
+        "previous", "say", "said", "use",
+    ];
+    NOISE.contains(&word)
+}
+
 fn terms(s: &str) -> BTreeSet<String> {
     s.split(|c: char| !c.is_alphanumeric())
         .filter(|s| !s.is_empty())
@@ -162,15 +172,9 @@ impl Agent {
         if !query.trim().is_empty() && all.is_empty() {
             return Err("expected searchable terms");
         }
-        let noise = [
-            "a", "an", "the", "to", "of", "this", "that", "was", "is", "for", "it", "do", "did",
-            "what", "where", "which", "my", "we", "i", "our", "and", "before", "how", "can", "on",
-            "in", "please", "are", "about", "find", "me", "with", "should", "could", "you", "last",
-            "previous", "say", "said", "use",
-        ];
         let reduced = all
             .iter()
-            .filter(|w| !noise.contains(&w.as_str()))
+            .filter(|w| !is_noise(w))
             .cloned()
             .collect::<BTreeSet<_>>();
         let keywords = if reduced.is_empty() { &all } else { &reduced };
