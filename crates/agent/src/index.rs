@@ -1,7 +1,9 @@
 //! Local archive of signed NDN Data packets. SQLite handles atomic commits and
 //! recovery. Only the encrypted vector pages of nearby clusters need a scan.
 use super::*;
+mod lexical;
 use hmac::{Hmac, Mac};
+pub(crate) use lexical::Query;
 use model2vec_rs::model::StaticModel;
 use rayon::prelude::*;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
@@ -34,6 +36,7 @@ pub struct Entry {
 }
 
 struct Keys {
+    lexical: bool,
     cipher: Zeroizing<[u8; 32]>,
     lookup: Zeroizing<[u8; 32]>,
 }
@@ -90,8 +93,13 @@ pub(super) fn db(path: &Path, write: bool) -> Result<Connection> {
 }
 
 fn keys(conn: &Connection, agent: &Agent) -> Result<Keys> {
-    let wrapped: Vec<u8> = conn
-        .query_row("SELECT value FROM meta WHERE name='keys'", [], |r| r.get(0))
+    let (wrapped, lexical): (Vec<u8>, bool) = conn
+        .query_row(
+            "SELECT value, name='keys-terms-v1' FROM meta
+             WHERE name IN ('keys','keys-terms-v1') ORDER BY name DESC LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
         .map_err(|_| ERROR)?;
     if wrapped.len() > 8192 {
         return Err(ERROR);
@@ -105,6 +113,7 @@ fn keys(conn: &Connection, agent: &Agent) -> Result<Keys> {
         return Err("incompatible archive");
     }
     Ok(Keys {
+        lexical,
         cipher: Zeroizing::new(raw[..32].try_into().map_err(|_| ERROR)?),
         lookup: Zeroizing::new(raw[32..64].try_into().map_err(|_| ERROR)?),
     })
@@ -259,6 +268,7 @@ fn scan(pages: &mut Vec<CipherPage>, k: &Keys, v: &Vector, best: &mut Best) -> R
 struct Record {
     id: String,
     topic: String,
+    text: String,
     wire: Vec<u8>,
     vector: Vector,
 }
@@ -313,7 +323,8 @@ impl Agent {
                   CREATE INDEX titles ON docs(title);
                   CREATE TABLE pages(id INTEGER PRIMARY KEY, bucket INTEGER NOT NULL, used INTEGER NOT NULL, data BLOB NOT NULL);
                   CREATE INDEX clusters ON pages(bucket,id);").map_err(|_| ERROR)?;
-                conn.execute("INSERT INTO meta VALUES ('keys',?1)", [wrapped])
+                lexical::create(&conn)?;
+                conn.execute("INSERT INTO meta VALUES ('keys-terms-v1',?1)", [wrapped])
                     .map_err(|_| ERROR)?;
                 let k = keys(&conn, self)?;
                 conn.execute(
@@ -328,6 +339,49 @@ impl Agent {
                 .map_err(|_| ERROR)?;
         }
         self.index_stats()
+    }
+
+    /// Upgrade a vector-only archive in one transaction. Older writers cannot
+    /// open the renamed key row and therefore cannot stale the new postings.
+    pub fn index_terms(&self, shared: bool) -> Result<IndexStats> {
+        let mut profile = Self::open(&self.dir)?;
+        profile.shared = shared;
+        let folder = File::open(&profile.dir).map_err(|_| ERROR)?;
+        folder.lock().map_err(|_| ERROR)?;
+        let mut conn = db(&profile.dir.join(profile.db_name()), true)?;
+        let tx = conn.transaction().map_err(|_| ERROR)?;
+        let k = keys(&tx, &profile)?;
+        if !k.lexical {
+            lexical::create(&tx)?;
+            let mut batch = lexical::Batch::default();
+            let mut docs = tx
+                .prepare("SELECT slot,data FROM docs ORDER BY slot")
+                .map_err(|_| ERROR)?;
+            let mut rows = docs.query([]).map_err(|_| ERROR)?;
+            let mut pending = 0;
+            while let Some(row) = rows.next().map_err(|_| ERROR)? {
+                let slot = row.get(0).map_err(|_| ERROR)?;
+                let hit = profile.archive_hit(
+                    &k,
+                    slot,
+                    row.get_ref(1)
+                        .map_err(|_| ERROR)?
+                        .as_blob()
+                        .map_err(|_| ERROR)?,
+                )?;
+                batch.add(&k, slot, &hit.topic, &hit.untrusted_text);
+                pending += 1;
+                if pending == 1024 {
+                    std::mem::take(&mut batch).apply(&tx, &k, false)?;
+                    pending = 0;
+                }
+            }
+            batch.apply(&tx, &k, false)?;
+            tx.execute("UPDATE meta SET name='keys-terms-v1' WHERE name='keys'", [])
+                .map_err(|_| ERROR)?;
+        }
+        tx.commit().map_err(|_| ERROR)?;
+        profile.index_stats()
     }
 
     pub fn index_stats(&self) -> Result<IndexStats> {
@@ -361,6 +415,7 @@ impl Agent {
         Ok(Record {
             id,
             topic: e.topic.to_ascii_lowercase(),
+            text: e.text.clone(),
             wire,
             vector,
         })
@@ -433,6 +488,7 @@ impl Agent {
             }
         }
         let mut added = 0;
+        let mut terms = lexical::Batch::default();
         {
             let mut insert = tx
                 .prepare(
@@ -487,6 +543,9 @@ impl Agent {
                     if count == 0 {
                         continue;
                     }
+                    if k.lexical {
+                        terms.add(&k, slot, &r.topic, &r.text);
+                    }
                     added += 1;
                     dirty = true;
                     vectors.extend_from_slice(bytemuck::cast_slice(&r.vector));
@@ -516,6 +575,7 @@ impl Agent {
                 }
             }
         }
+        terms.apply(&tx, &k, false)?;
         tx.commit().map_err(|_| ERROR)?;
         Ok(added)
     }
@@ -591,12 +651,26 @@ impl Agent {
             params![k.seal(page_aad(page, bucket, n).as_bytes(), &v)?, page],
         )
         .map_err(|_| ERROR)?;
+        if k.lexical {
+            let data: Vec<u8> = tx
+                .query_row("SELECT data FROM docs WHERE slot=?1", [slot], |row| {
+                    row.get(0)
+                })
+                .map_err(|_| ERROR)?;
+            let hit = self.archive_hit(&k, slot, &data)?;
+            if hit.id != id {
+                return Err(ERROR);
+            }
+            let mut terms = lexical::Batch::default();
+            terms.add(&k, slot, &hit.topic, &hit.untrusted_text);
+            terms.apply(&tx, &k, true)?;
+        }
         tx.execute("DELETE FROM docs WHERE slot=?1", [slot])
             .map_err(|_| ERROR)?;
         tx.commit().map_err(|_| ERROR)
     }
 
-    pub(crate) fn candidates(&self, query: &str, vector: &[f32]) -> Result<Vec<Hit>> {
+    pub(crate) fn candidates(&self, query: &str, vector: &[f32]) -> Result<(Vec<Hit>, Query)> {
         let mut conn = db(&self.dir.join(self.db_name()), false)?;
         let tx = conn.transaction().map_err(|_| ERROR)?;
         let k = keys(&tx, self)?;
@@ -661,15 +735,17 @@ impl Agent {
         }
         scan(&mut pages, &k, &v, &mut best)?;
         slots.extend(best.into_iter().map(|Reverse((_, slot))| slot));
+        let plan = Query::candidates(&tx, &k, query, &mut slots)?;
         let mut get = tx
             .prepare("SELECT data FROM docs WHERE slot=?1")
             .map_err(|_| ERROR)?;
-        slots
+        let hits = slots
             .into_iter()
             .map(|slot| {
                 let raw: Vec<u8> = get.query_row([slot], |r| r.get(0)).map_err(|_| ERROR)?;
                 self.archive_hit(&k, slot, &raw)
             })
-            .collect()
+            .collect::<Result<Vec<_>>>()?;
+        Ok((hits, plan))
     }
 }

@@ -7,7 +7,7 @@ This is an experimental profile for synthetic data and controlled evaluations. I
 | Surface | Mechanism | Remaining exposure |
 | --- | --- | --- |
 | Local state | AES-256-GCM with a random profile key and a fresh 96-bit nonce | File size, changes and host access |
-| Private archive and contributions | Separate random AES-256-GCM keys, encrypted packets and vector pages, HMAC-SHA-384 lookup tags | Database structure, repeated tags, clusters and access patterns |
+| Private archive and contributions | Separate random AES-256-GCM keys, encrypted packets, vector pages and term postings, HMAC-SHA-384 lookup tags | Database structure, repeated tags, approximate stem frequency, slot ranges, clusters and access patterns |
 | Recipient transfers and federated search | ML-KEM-1024 establishes a fresh 256-bit key per message. AES-256-GCM protects its payload | Names, peer aliases, size, timing and traffic patterns |
 | Software key storage | Owner-only directory and files | A copy of the profile includes decryption material |
 | Hardware key storage | A separate Secure Enclave ML-KEM-1024 key protects the local AES key and the recipient seed with AES-256-GCM | An authorized process on the original Mac can request decryption |
@@ -43,4 +43,4 @@ Run `cargo test --locked -p ndn-agent` for permissions, message scope, recipient
 cargo test --locked -p ndn-agent cryptokit -- --ignored
 ```
 
-The [installer test](https://github.com/mstits/ndn-agent-lab/blob/main/check_install.py) exercises rewrapping a populated software vault, reopening both indexes and active data, repeated installation and rejecting a damaged hardware envelope. The [network trial](https://github.com/mstits/ndn-agent-lab/blob/main/federated_trial.py) verifies publisher digests, policy removal, withdrawal and local recovery. Share issues privately with the repository owner. Include the version, affected command and a synthetic reproduction with no secrets.
+The [installer test](https://github.com/mstits/ndn-agent-lab/blob/main/check_install.py) exercises rewrapping a populated software vault, reopening both indexes and active data, repeated installation and rejecting a damaged hardware envelope. The [network trial](https://github.com/mstits/ndn-agent-lab/blob/main/federated_trial.py) verifies publisher digests, policy removal, withdrawal and local recovery. Send sensitive findings using the [private reporting form](https://github.com/mstits/ndn-agent-security-review/security/advisories/new). Include the version, affected command and a synthetic reproduction with no secrets.

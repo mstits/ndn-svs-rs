@@ -3,3 +3,24 @@
 
 .DS_Store
 /bindings/node/*.node
+
+# Local profiles and build inputs
+.private-agent*/
+.env
+.env.*
+signing.seed
+auth.key
+auth.pin
+auth.next
+auth-*.cert
+vault.key
+vault.agekey
+device.json
+state.aes
+state.age
+*.sqlite3
+*.sqlite3-*
+*.safetensors
+*.gguf
+*.pem
+*.p12

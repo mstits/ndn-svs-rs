@@ -285,7 +285,14 @@ impl Agent {
         }
         responded.sort();
         truncated.sort();
-        let mut context = self.rank(query, pool.into_iter().map(Ok), 3, 4096, true)?;
+        let mut context = self.rank(
+            query,
+            pool.into_iter().map(Ok),
+            3,
+            4096,
+            true,
+            &index::Query::default(),
+        )?;
         context.skipped += local.skipped;
         Ok(Federated {
             context,

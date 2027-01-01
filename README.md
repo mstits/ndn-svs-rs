@@ -56,7 +56,7 @@ fn lookup(dir: &Path) -> ndn_agent::Result<()> {
 
 **Local memory.** Identical notes under one identity reuse the same content-derived name. A different body creates a new immutable entry. Each read verifies the name, signature and identity. Keyword search prioritizes exact topics and title matches. Results include up to five matches and a count of invalid or untrusted records skipped. Inventory lists all valid active entries. The archive is searchable and directly readable by ID. `forget DIRECTORY ID` removes a local record and any active listing for it. Previously distributed copies persist.
 
-**Automatic context.** Call `Agent::prepare(task)` or `ndn-agent prepare DIRECTORY TASK` before generation. The read-only result includes verified citations, ranking scores, retrieval mode, skipped items and a byte count. The budget is three records and 4,096 bytes of titles and bodies for tasks up to 2,048 bytes. Without a model, preparation uses keyword matching. To enable hybrid ranking, use the [lab installer](https://github.com/mstits/ndn-agent-lab/blob/main/model_assets.py) and run `ndn-agent semantic DIRECTORY MODEL_DIR`. The Rust loader checks three pinned model assets, then uses local Model2Vec vectors alongside keyword hits. Configured profiles fail on a missing or invalid model. Weights are reused within the process. Search recomputes embeddings for active entries and the highest-ranked archive candidates. Neither query nor embeddings leave the process during preparation. Authorization and expiry are checked before ranking. The ranker compares the full sentence and its content words against the note and title. A weak match needs support from both views and a clear lead over the runner-up. It can abstain or confuse related senses of a word. See the [per-query results](https://github.com/mstits/ndn-agent-lab/blob/main/evidence/retrieval.json).
+**Automatic context.** Call `Agent::prepare(task)` or `ndn-agent prepare DIRECTORY TASK` before generation. The read-only result includes verified citations, ranking scores, retrieval mode, skipped items and a byte count. The budget is three records and 4,096 bytes of titles and bodies for tasks up to 2,048 bytes. Without a model, preparation uses keyword matching. To enable hybrid ranking, use the [lab installer](https://github.com/mstits/ndn-agent-lab/blob/main/model_assets.py) and run `ndn-agent semantic DIRECTORY MODEL_DIR`. The Rust loader checks three pinned model assets, then uses local Model2Vec vectors alongside keyword hits. Configured profiles fail on a missing or invalid model. Weights are reused within the process. Search recomputes embeddings for active entries and the highest-ranked archive candidates. Neither query nor embeddings leave the process during preparation. Authorization and expiry are checked before ranking. The ranker compares the full sentence and its content words against the note and title. Indexed archives can also supply [stemmed term matches](#term-index-and-upgrades). A weak match needs support from both views and a clear lead over the runner-up. It can abstain or confuse related senses of a word. See the [per-query results](https://github.com/mstits/ndn-agent-lab/blob/main/evidence/retrieval.json).
 
 ### Persistent local archive
 
@@ -73,7 +73,22 @@ The archive receives newline-delimited JSON on stdin, with one `topic` and one `
 
 - SQLite stores each signed Data packet separately. AES-256-GCM protects packets, centroids and vector pages. A local vault key wraps independent random encryption and HMAC-SHA-384 lookup keys. The database exposes sizes, approximate record counts, cluster membership, page activity and equality of keyed title tags. Its contents have no external rollback or completeness guarantee. Preserve the entire profile in a consistent backup while writers are stopped.
 - Each vector has 256 signed 8-bit coordinates. Once there are enough samples, the importer learns 128 centroids from an early sample. The first pass includes unclustered records, exact-title candidates and the 12 nearest clusters. Without an exact title or a strong candidate, search scans the other encrypted pages in parallel. Results are approximate. A shifted topic distribution can increase the cost of fallback or lower recall.
-- Up to 48 vector candidates and 16 exact-title candidates undergo packet verification and full-precision reranking with the active notes. Deletion removes the document and clears its vector slot. Disk pages and learned centroids may remain. The [scale fixture](https://github.com/mstits/ndn-agent-lab/blob/main/scale_trial.py) includes forced process boundaries, a duplicate retry, direct citation checks and deletion.
+- Up to 48 vector, 48 term and 16 exact-title candidates enter the same verification and ranking pass as active notes. An exact title ranks first. Deletion removes the document and clears its vector slot. Disk pages and learned centroids may remain. The [scale fixture](https://github.com/mstits/ndn-agent-lab/blob/main/scale_trial.py) includes forced process boundaries, a duplicate retry, direct citation checks and deletion.
+
+### Term index and upgrades
+
+A rare term can locate a note even if the nearest vector clusters miss it. New archives and contribution indexes track terms from the first insert. Starting at 256 notes, the [term index](crates/agent/src/index/lexical.rs) selects candidates by BM25 and the [ranker](crates/agent/src/semantic.rs) scores the verified text again. Smaller collections, older indexes and queries with no indexed terms use the earlier ranking path.
+
+For a vector-only archive, stop older writers and make a consistent backup. The new reader can use the original format. To enable term retrieval, run the command for each existing index once. The conversion reads and verifies every packet inside a single transaction. Allow extra disk space for the journal and postings. Older binaries cannot reopen a converted index. A failed transaction leaves the previous format readable.
+
+```sh
+ndn-agent index-terms "$dir"
+ndn-agent index-contribution-terms "$dir"  # only if contributions.sqlite3 exists
+```
+
+The tokenizer splits on non-alphanumeric characters, lowercases and stems English alphabetic words. Each stem gets an HMAC-SHA-384 lookup tag. AES-256-GCM protects groups of slot offsets, frequencies and lengths. Tag equality, block ranges, access patterns and approximate frequencies remain visible. Deleting a record updates its postings, vector and packet in one transaction.
+
+For reproducibility, the search uses up to 32 distinct terms and 500,000 postings. It drops absent terms and weights below 1.5, using the natural log of `(N + 1) / (df + 0.5)`. BM25 uses k1 1.2, b 0.65 and a fixed reference length of 120 tokens. The combined score adds normalized BM25, full-sentence cosine and 0.6 times an ordered proximity score. Neighboring query terms contribute most when adjacent and stop contributing after eight positions. See the [FiQA results](https://github.com/mstits/ndn-agent-lab#retrieval-beyond-authored-examples) for comparison with SQLite FTS5. Federated search uses each publisher's own statistics locally. The caller compares replies without pooling private term frequencies.
 
 **Trust and discovery.** Initialize each profile separately. Keep the generated name, root, key and private directory. Exchange public pins through a trusted channel. An operator can edit `agent.json` to add the following fields to a reviewer. Both parties must use the same root, with forwarder routes to each serving agent. Reopen Rust handles after a policy edit. The service and language adapters reload on each request.
 
@@ -200,6 +215,8 @@ A change takes effect locally once delivered. The supervisor must deliver missed
 
 ## Reproduce the cross-language check
 
+The [duplicate-epoch test](tests/vectors.rs) checks the same canonical bytes and inclusive range as [python-ndn PR 120](https://github.com/named-data/python-ndn/pull/120) when a sequence crosses 2³².
+
 The [fixture](interop/restart.json) covers three producers, a restart, a stale claim and a sequence crossing 255. The independent checks use a sibling agent lab environment, Node 24.24 and the [NDNd source](https://github.com/named-data/ndnd/tree/c269ab623a92e8bee759a8b8e88655d14acd6ba1/std/ndn/svs/v3) with Go 1.27. Run from this directory after building. For Python, prepare the environment in [the agent lab](https://github.com/mstits/ndn-agent-lab) first.
 
 ```sh
@@ -243,3 +260,11 @@ Names are complete Name TLVs. Use Python bytes or Node Buffers. JavaScript uses 
 The [packet module](src/packet.rs) implements a narrow [v0.3 Data](https://docs.named-data.net/NDN-packet-spec/current/data.html) profile with Content, optional Blob type and freshness, and Ed25519 with a Name KeyLocator. Verification covers the original signed bytes. Unknown or unsupported fields are rejected. The `unix-client` feature adds bounded single-packet fetch and exact Interest replies on a local forwarder face. It handles bare Data and a subset of unfragmented NDNLPv2. The [catalog crate](crates/catalog/src/lib.rs) shares operator-selected names, public keys and optional packet digests.
 
 This is a prototype. Authenticate announcements before merging and keep successful delivery state separate from advertised progress. The live peer uses one epoch per run and a pinned issuer. General trust chains, automated cross-site control distribution and browser transports remain outside this profile.
+
+## Contributing
+
+Run `cargo test --locked --workspace --all-features`, `cargo fmt --all --check` and `cargo clippy --locked --workspace --all-features --all-targets -- -D warnings`. For wire changes, include exact input bytes and the expected result from a second implementation. For changes to ranking, report the baseline, byte limit and misses on the same corpus. Use [private reporting](SECURITY.md) for sensitive findings.
+
+## License
+
+The [MIT License](LICENSE) covers the original code and documentation in this repository. Dependencies retain their own licenses.

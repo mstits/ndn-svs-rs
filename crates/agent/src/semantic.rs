@@ -123,13 +123,13 @@ impl Agent {
         let vector = model
             .as_ref()
             .map(|m| m.encode_single(&query.to_lowercase()));
-        let archive = if !query.trim().is_empty() && self.has_index()? {
+        let (archive, plan) = if !query.trim().is_empty() && self.has_index()? {
             self.candidates(
                 query,
                 vector.as_deref().ok_or("archive requires semantic model")?,
             )?
         } else {
-            vec![]
+            Default::default()
         };
         // Neither the active vault nor its private archive participate in a served query.
         let items = if self.shared {
@@ -144,6 +144,7 @@ impl Agent {
             limit,
             budget,
             strict,
+            &plan,
         )
     }
 
@@ -155,6 +156,7 @@ impl Agent {
         limit: usize,
         budget: usize,
         strict: bool,
+        plan: &index::Query,
     ) -> Result<Context> {
         let all = terms(query);
         if !query.trim().is_empty() && all.is_empty() {
@@ -199,7 +201,7 @@ impl Agent {
             let lexical = (top as f32 + 0.65 * body as f32) / keywords.len().max(1) as f32;
             // Preserve the full sentence and compare a second view containing
             // only content words. Titles help separate neighboring subjects.
-            let (semantic, agreement) = if let (Some(m), Some(q)) = (&model, &vector) {
+            let (semantic, agreement, sentence) = if let (Some(m), Some(q)) = (&model, &vector) {
                 let doc = m.encode_single(&format!("{}. {}", hit.topic, hit.untrusted_text));
                 let sentence = cosine(q, &doc);
                 let focus = focused.as_ref().unwrap_or(q);
@@ -207,16 +209,22 @@ impl Agent {
                 let heading = cosine(focus, &m.encode_single(&hit.topic));
                 let context = 0.55 * sentence + 0.45 * core;
                 let score = context + 0.32 * (heading - context).max(0.);
-                (score, sentence.min(core))
+                (score, sentence.min(core), sentence)
             } else {
-                (0., 0.)
+                (0., 0., 0.)
             };
+            let sparse = plan.score(&hit);
             let accepted = exact
+                || sparse.is_some_and(|(bm25, _)| bm25 >= 0.32)
                 || keywords.is_empty()
                 || semantic >= MIN_SIM
                 || (lexical > 0. && (!strict || lexical >= 0.3));
             let score = if exact {
                 1.0
+            } else if let Some((bm25, near)) = sparse {
+                let fused = (bm25 + sentence + 0.6 * near).max(0.);
+                // Monotone compression keeps exact title matches first.
+                fused / (1. + fused)
             } else if model.is_some() {
                 (0.76 * semantic.max(0.) + 0.24 * lexical.min(1.)).min(0.999)
             } else {

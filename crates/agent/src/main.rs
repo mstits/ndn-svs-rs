@@ -42,6 +42,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ("device-init", []) => emit(agent.enroll_device()?),
         ("device-pin", []) => emit(agent.device_pin()?),
         ("init-index", []) => emit(agent.init_index()?),
+        ("index-terms", []) => emit(agent.index_terms(false)?),
+        ("index-contribution-terms", []) => emit(agent.index_terms(true)?),
         ("index", []) => emit(agent.index_stats()?),
         ("federated", [task]) => emit(agent.federated(task).await?),
         ("contributions", [task]) => emit(agent.contributions(task)?),

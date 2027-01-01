@@ -1,4 +1,5 @@
 [package]
+license = "MIT"
 name = "svs-v3-lab"
 edition = "2024"
 version = "0.1.0"

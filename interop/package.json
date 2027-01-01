@@ -1,6 +1,7 @@
 {
   "name": "svs-interop-lab",
   "private": true,
+  "license": "MIT",
   "dependencies": {
     "@ndn/svs": "0.0.20260427",
     "@ndn/packet": "0.0.20260427",

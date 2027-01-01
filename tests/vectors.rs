@@ -97,3 +97,23 @@ fn long_tlvs_and_oversized_merges() {
     };
     assert!(make(1).reconcile(&make(2)).is_err());
 }
+
+#[test]
+fn duplicate_node_entries_recover_one_sequence_above_u32() {
+    let local = decode("c91aca180703080161d209d40102d604ffffffffd206d40103d60101");
+    let high = "ca140703080161d20dd40102d6080000000100000000";
+    let low = "ca150703080161d206d40102d60107d206d40103d60101";
+    for (a, b) in [(high, low), (low, high)] {
+        let remote = decode(&format!("c92d{a}{b}"));
+        let (merged, gaps) = local.reconcile(&remote).unwrap();
+        assert_eq!(
+            hex::encode(merged.encode().unwrap()),
+            "c91eca1c0703080161d20dd40102d6080000000100000000d206d40103d60101"
+        );
+        assert_eq!(gaps.len(), 1);
+        assert_eq!(
+            (gaps[0].boot, gaps[0].first, gaps[0].last),
+            (2, 1_u64 << 32, 1_u64 << 32)
+        );
+    }
+}
