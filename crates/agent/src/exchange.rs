@@ -634,6 +634,10 @@ impl Agent {
     }
     fn answer(&self, wire: &[u8]) -> Result<Vec<u8>> {
         let Some(name) = packet::exact_interest_name(wire) else {
+            let prefix = generic_name(&format!("{}/search", self.prefix(&self.config.name)))?;
+            if let Ok(raw) = stream::parameters(wire, &prefix) {
+                return self.answer_search(wire, &raw);
+            }
             return self.execute(wire, now());
         };
         let uri = packet::generic_uri(&name)?;
@@ -704,6 +708,7 @@ mod tests {
                     advertise: false,
                     recipient: None,
                     receive: false,
+                    ..Peer::default()
                 },
             );
             b.peers.insert(
@@ -720,6 +725,7 @@ mod tests {
                     advertise: false,
                     recipient: None,
                     receive: false,
+                    ..Peer::default()
                 },
             );
             b.publish = true;
@@ -938,8 +944,8 @@ mod tests {
         let h = p.buyer.remember("Private", "Only visible to this owner")?;
         let dir = &p.buyer.dir;
         private_file(&dir.join("state.json"), &encode(&p.buyer.state()?)?)?;
-        fs::remove_file(dir.join("state.age")).unwrap();
-        fs::remove_file(dir.join("vault.agekey")).unwrap();
+        fs::remove_file(dir.join("state.aes")).unwrap();
+        fs::remove_file(dir.join("vault.key")).unwrap();
         assert!(p.buyer.remember("New", "not protected").is_err());
         p.buyer.protect()?;
         p.buyer.protect()?;
@@ -951,9 +957,9 @@ mod tests {
         private_file(&dir.join("state.json"), &encode(&State::default())?)?;
         assert!(p.buyer.protect().is_err());
         assert!(dir.join("state.json").exists());
-        fs::remove_file(dir.join("vault.agekey")).unwrap();
+        fs::remove_file(dir.join("vault.key")).unwrap();
         assert!(p.buyer.protect().is_err());
-        assert!(!dir.join("vault.agekey").exists());
+        assert!(!dir.join("vault.key").exists());
         Ok(())
     }
     #[test]

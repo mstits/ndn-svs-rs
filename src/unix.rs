@@ -142,6 +142,15 @@ pub async fn fetch_wire(socket: &Path, name: &[u8]) -> Result<Bytes> {
 /// Exchange a pre-encoded Interest with a local forwarder. Authenticate the
 /// reply against the exact requested name and trusted key before consuming it.
 pub async fn exchange_wire(socket: &Path, interest: &[u8]) -> Result<Bytes> {
+    exchange_wire_with_timeout(socket, interest, Duration::from_millis(LIFETIME_MS.into())).await
+}
+
+/// Use a waiting period consistent with the supplied Interest lifetime.
+pub async fn exchange_wire_with_timeout(
+    socket: &Path,
+    interest: &[u8],
+    wait: Duration,
+) -> Result<Bytes> {
     packet::interest_name(interest)?;
     let exchange = async {
         let mut stream = UnixStream::connect(socket)
@@ -153,7 +162,7 @@ pub async fn exchange_wire(socket: &Path, interest: &[u8]) -> Result<Bytes> {
             .map_err(|_| "failed to send Interest")?;
         read_data(&mut stream).await
     };
-    timeout(Duration::from_millis(LIFETIME_MS.into()), exchange)
+    timeout(wait, exchange)
         .await
         .map_err(|_| "Interest timed out")?
 }

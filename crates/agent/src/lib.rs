@@ -4,10 +4,14 @@ mod device;
 mod discovery;
 pub use discovery::{Discoveries, Service};
 mod exchange;
+mod federation;
+pub use federation::Federated;
 mod index;
 pub use index::{Entry, IndexStats};
+mod legacy;
 mod memory;
 mod private;
+mod protection;
 mod semantic;
 pub use exchange::portable::PortableHistory;
 pub use exchange::{Card, Offer, Outcome, Reputation, SkillHistory};
@@ -49,6 +53,12 @@ pub struct Peer {
     pub recipient: Option<String>,
     #[serde(default)]
     pub receive: bool,
+    /// Allow explicit encrypted queries to this peer.
+    #[serde(default)]
+    pub search: bool,
+    /// Allow this peer to search the separate contributions database.
+    #[serde(default)]
+    pub serve_index: bool,
     #[serde(default)]
     pub delegate: bool,
     #[serde(default)]
@@ -90,6 +100,7 @@ struct State {
 pub struct Agent {
     dir: PathBuf,
     config: Config,
+    shared: bool,
     seed: Zeroizing<[u8; 32]>,
 }
 
@@ -173,7 +184,8 @@ impl Config {
                 || p.device.as_deref().is_some_and(|d| device::key(d).is_err())
                 || p.recipient
                     .as_deref()
-                    .is_some_and(|k| k.parse::<age::pq::Recipient>().is_err())
+                    .is_some_and(|k| k.parse::<protection::Recipient>().is_err())
+                || ((p.search || p.serve_index) && p.recipient.is_none())
                 || p.auto_topics.len() > 16
                 || p.auto_topics.iter().any(|t| !valid_topic(t))
                 || (!p.auto_topics.is_empty() && !p.catalog)
@@ -188,6 +200,14 @@ impl Config {
 impl Agent {
     /// Creates a new private, offline profile. Never replaces an existing directory.
     pub fn init(dir: &Path, name: &str, root: &str) -> Result<Config> {
+        Self::init_with_protection(dir, name, root, false)
+    }
+    pub fn init_with_protection(
+        dir: &Path,
+        name: &str,
+        root: &str,
+        hardware: bool,
+    ) -> Result<Config> {
         let seed = random()?;
         let cfg = Config {
             root: root.into(),
@@ -199,13 +219,14 @@ impl Agent {
             peers: BTreeMap::new(),
         };
         cfg.check()?;
+        let pending = protection::NewKey::prepare(hardware)?;
         fs::DirBuilder::new()
             .mode(0o700)
             .create(dir)
             .map_err(|_| "expected a new profile directory")?;
         private_file(&dir.join(".gitignore"), b"*\n")?;
         private_file(&dir.join("signing.seed"), seed.as_ref())?;
-        private::create(dir)?;
+        private::create(dir, pending)?;
         private_file(
             &dir.join("agent.json"),
             &serde_json::to_vec_pretty(&cfg).map_err(|_| "configuration error")?,
@@ -237,6 +258,7 @@ impl Agent {
         Ok(Self {
             dir: dir.to_owned(),
             config,
+            shared: false,
             seed,
         })
     }

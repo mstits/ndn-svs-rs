@@ -253,6 +253,11 @@ impl Agent {
             ndn_agent::Agent::open(&self.home)?.archive(&records)
         })
     }
+    fn federated(&self, py: Python<'_>, query: &str) -> PyResult<Py<PyAny>> {
+        self.invoke(py, async {
+            ndn_agent::Agent::open(&self.home)?.federated(query).await
+        })
+    }
     fn discover(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         self.invoke(py, async {
             ndn_agent::Agent::open(&self.home)?.discover().await

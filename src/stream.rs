@@ -22,6 +22,14 @@ pub fn sync_name(group: &[u8]) -> Result<Bytes> {
 
 /// The caller supplies signed Data named exactly group/v=3.
 pub fn announcement(prefix: &[u8], data: &[u8]) -> Result<Bytes> {
+    announcement_with_lifetime(prefix, data, 1000)
+}
+
+/// Parameterized Interest with a caller-selected lifetime for slower operations.
+pub fn announcement_with_lifetime(prefix: &[u8], data: &[u8], millis: u32) -> Result<Bytes> {
+    if millis == 0 {
+        return Err("zero Interest lifetime");
+    }
     let prefix = name_value(prefix)?;
     let mut nonce = [0; 4];
     getrandom::fill(&mut nonce).map_err(|_| "no nonce entropy")?;
@@ -36,7 +44,7 @@ pub fn announcement(prefix: &[u8], data: &[u8]) -> Result<Bytes> {
         });
         body.write_tlv(18, &[]);
         body.write_tlv(10, &nonce);
-        write_number(body, 12, 1000);
+        write_number(body, 12, millis.into());
         body.write_raw(&tail);
     });
     finish(out)

@@ -1,10 +1,6 @@
 //! Local archive of signed NDN Data packets. SQLite handles atomic commits and
 //! recovery. Only the encrypted vector pages of nearby clusters need a scan.
 use super::*;
-use chacha20poly1305::{
-    KeyInit, XChaCha20Poly1305, XNonce,
-    aead::{Aead, Payload},
-};
 use hmac::{Hmac, Mac};
 use model2vec_rs::model::StaticModel;
 use rayon::prelude::*;
@@ -16,7 +12,7 @@ const PAGE: usize = 256;
 const LISTS: usize = 128;
 const PROBES: usize = 12;
 const KEEP: usize = 48;
-const FORMAT: &[u8] = b"ndn-local-index-v1/potion-base-8M/bf8b0566";
+const FORMAT: &[u8] = b"ndn-local-index-v2/potion-base-8M/bf8b0566";
 const DB: &str = "archive.sqlite3";
 const ERROR: &str = "archive storage unavailable or corrupt";
 type Vector = [i8; WIDTH];
@@ -38,41 +34,30 @@ pub struct Entry {
 }
 
 struct Keys {
-    cipher: XChaCha20Poly1305,
+    cipher: Zeroizing<[u8; 32]>,
     lookup: Zeroizing<[u8; 32]>,
 }
 
 impl Keys {
     fn seal(&self, aad: &[u8], data: &[u8]) -> Result<Vec<u8>> {
-        let mut nonce = XNonce::default();
-        getrandom::fill(&mut nonce).map_err(|_| "no local entropy")?;
-        let ciphertext = self
-            .cipher
-            .encrypt(&nonce, Payload { aad, msg: data })
-            .map_err(|_| ERROR)?;
-        Ok([nonce.as_slice(), &ciphertext].concat())
+        protection::seal(self.cipher.as_ref(), aad, data)
     }
     fn open(&self, aad: &[u8], data: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
-        if !(40..=1024 * 1024).contains(&data.len()) {
+        if !(28..=1024 * 1024).contains(&data.len()) {
             return Err(ERROR);
         }
-        let (nonce, msg) = data.split_at(24);
-        let nonce = XNonce::try_from(nonce).map_err(|_| ERROR)?;
-        self.cipher
-            .decrypt(&nonce, Payload { aad, msg })
-            .map(Zeroizing::new)
-            .map_err(|_| "index authentication failed")
+        protection::open(self.cipher.as_ref(), aad, data)
     }
-    fn tag(&self, kind: &[u8], value: &str) -> [u8; 32] {
-        let mut mac =
-            <Hmac<Sha256> as Mac>::new_from_slice(self.lookup.as_ref()).expect("fixed key length");
+    fn tag(&self, kind: &[u8], value: &str) -> [u8; 48] {
+        let mut mac = <Hmac<sha2::Sha384> as Mac>::new_from_slice(self.lookup.as_ref())
+            .expect("fixed key length");
         mac.update(kind);
         mac.update(value.as_bytes());
         mac.finalize().into_bytes().into()
     }
 }
 
-fn db(path: &Path, write: bool) -> Result<Connection> {
+pub(super) fn db(path: &Path, write: bool) -> Result<Connection> {
     let meta = path.symlink_metadata().map_err(|_| ERROR)?;
     if !meta.is_file() || meta.permissions().mode() & 0o077 != 0 {
         return Err("insecure archive file");
@@ -111,18 +96,16 @@ fn keys(conn: &Connection, agent: &Agent) -> Result<Keys> {
     if wrapped.len() > 8192 {
         return Err(ERROR);
     }
-    let raw = Zeroizing::new(
-        age::decrypt(&private::identity(&agent.dir)?, &wrapped)
-            .map_err(|_| "archive identity mismatch")?,
-    );
-    if raw.len() != 64 + FORMAT.len() + 64
-        || &raw[64..64 + FORMAT.len()] != FORMAT
-        || &raw[64 + FORMAT.len()..] != agent.config.public_key.as_bytes()
+    let raw = protection::identity(&agent.dir)?.unwrap(agent.index_format(), &wrapped)?;
+    let format = agent.index_format();
+    if raw.len() != 64 + format.len() + 64
+        || &raw[64..64 + format.len()] != format
+        || &raw[64 + format.len()..] != agent.config.public_key.as_bytes()
     {
         return Err("incompatible archive");
     }
     Ok(Keys {
-        cipher: XChaCha20Poly1305::new_from_slice(&raw[..32]).map_err(|_| ERROR)?,
+        cipher: Zeroizing::new(raw[..32].try_into().map_err(|_| ERROR)?),
         lookup: Zeroizing::new(raw[32..64].try_into().map_err(|_| ERROR)?),
     })
 }
@@ -281,8 +264,25 @@ struct Record {
 }
 
 impl Agent {
+    fn db_name(&self) -> &'static str {
+        if self.shared {
+            "contributions.sqlite3"
+        } else {
+            DB
+        }
+    }
+    fn index_format(&self) -> &'static [u8] {
+        if self.shared {
+            b"ndn-shared-index-v2/potion-base-8M/bf8b0566"
+        } else {
+            FORMAT
+        }
+    }
     pub fn has_index(&self) -> Result<bool> {
-        self.dir.join(DB).try_exists().map_err(|_| ERROR)
+        self.dir
+            .join(self.db_name())
+            .try_exists()
+            .map_err(|_| ERROR)
     }
 
     /// Create the database beside the protected vault. Never overwrite an existing index.
@@ -292,12 +292,14 @@ impl Agent {
         let folder = File::open(&self.dir).map_err(|_| ERROR)?;
         folder.lock().map_err(|_| ERROR)?;
         if !self.has_index()? {
-            let key = private::identity(&self.dir)?;
+            let key = protection::identity(&self.dir)?;
             let mut material = Zeroizing::new(vec![0u8; 64]);
             getrandom::fill(&mut material).map_err(|_| "no local entropy")?;
-            material.extend_from_slice(FORMAT);
+            material.extend_from_slice(self.index_format());
             material.extend_from_slice(self.config.public_key.as_bytes());
-            let wrapped = age::encrypt(&key.to_public(), &material).map_err(|_| ERROR)?;
+            let wrapped = key
+                .wrap(self.index_format(), &material)
+                .map_err(|_| ERROR)?;
             let tmp = self.dir.join("archive.next");
             if tmp.try_exists().map_err(|_| ERROR)? {
                 fs::remove_file(&tmp).map_err(|_| ERROR)?;
@@ -321,7 +323,7 @@ impl Agent {
                 .map_err(|_| ERROR)?;
                 conn.execute_batch("COMMIT").map_err(|_| ERROR)?;
             }
-            fs::rename(tmp, self.dir.join(DB))
+            fs::rename(tmp, self.dir.join(self.db_name()))
                 .and_then(|_| folder.sync_all())
                 .map_err(|_| ERROR)?;
         }
@@ -329,7 +331,7 @@ impl Agent {
     }
 
     pub fn index_stats(&self) -> Result<IndexStats> {
-        let path = self.dir.join(DB);
+        let path = self.dir.join(self.db_name());
         let conn = db(&path, false)?;
         let k = keys(&conn, self)?;
         let (records, pages) = conn
@@ -376,8 +378,12 @@ impl Agent {
             .collect::<Result<_>>()?;
         let folder = File::open(&self.dir).map_err(|_| ERROR)?;
         folder.lock().map_err(|_| ERROR)?;
-        let active = self.state()?;
-        let mut conn = db(&self.dir.join(DB), true)?;
+        let active = if self.shared {
+            State::default()
+        } else {
+            self.state()?
+        };
+        let mut conn = db(&self.dir.join(self.db_name()), true)?;
         let tx = conn.transaction().map_err(|_| ERROR)?;
         let k = keys(&tx, self)?;
         let mut c = centers(&tx, &k)?;
@@ -531,7 +537,7 @@ impl Agent {
         if !self.has_index()? {
             return Ok(None);
         }
-        let conn = db(&self.dir.join(DB), false)?;
+        let conn = db(&self.dir.join(self.db_name()), false)?;
         let k = keys(&conn, self)?;
         let row = conn
             .query_row(
@@ -553,7 +559,7 @@ impl Agent {
     pub(crate) fn forget_archived(&self, id: &str) -> Result<()> {
         let folder = File::open(&self.dir).map_err(|_| ERROR)?;
         folder.lock().map_err(|_| ERROR)?;
-        let mut conn = db(&self.dir.join(DB), true)?;
+        let mut conn = db(&self.dir.join(self.db_name()), true)?;
         let tx = conn.transaction().map_err(|_| ERROR)?;
         let k = keys(&tx, self)?;
         let slot: i64 = tx
@@ -591,7 +597,7 @@ impl Agent {
     }
 
     pub(crate) fn candidates(&self, query: &str, vector: &[f32]) -> Result<Vec<Hit>> {
-        let mut conn = db(&self.dir.join(DB), false)?;
+        let mut conn = db(&self.dir.join(self.db_name()), false)?;
         let tx = conn.transaction().map_err(|_| ERROR)?;
         let k = keys(&tx, self)?;
         let mut slots = std::collections::BTreeSet::<i64>::new();
@@ -639,7 +645,7 @@ impl Agent {
                     .map_err(|_| ERROR)?
                     .as_blob()
                     .map_err(|_| ERROR)?;
-                if data.len() > WIDTH * PAGE + 40 {
+                if data.len() > WIDTH * PAGE + 28 {
                     return Err(ERROR);
                 }
                 pages.push(CipherPage {

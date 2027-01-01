@@ -15,8 +15,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let [cmd, home, rest @ ..] = args.as_slice() else {
         return Err("usage: ndn-agent COMMAND DIRECTORY [ARGS]".into());
     };
-    if let ("init", [name, root]) = (cmd.as_str(), rest) {
-        return emit(Agent::init(Path::new(home), name, root)?);
+    if let ("init" | "init-hardware", [name, root]) = (cmd.as_str(), rest) {
+        return emit(Agent::init_with_protection(
+            Path::new(home),
+            name,
+            root,
+            cmd == "init-hardware",
+        )?);
     }
     let agent = Agent::open(Path::new(home))?;
     match (cmd.as_str(), rest) {
@@ -25,11 +30,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             std::io::stdin().take(3001).read_to_string(&mut body)?;
             emit(agent.remember(topic, &body)?)
         }
+        ("upgrade" | "upgrade-hardware", [target]) => {
+            emit(agent.upgrade(Path::new(target), cmd == "upgrade-hardware")?)
+        }
+        ("vault-status", []) => emit(agent.vault_status()?),
+        ("vault-lock", []) => emit(agent.lock_vault()?),
         ("device-init", []) => emit(agent.enroll_device()?),
         ("device-pin", []) => emit(agent.device_pin()?),
         ("init-index", []) => emit(agent.init_index()?),
         ("index", []) => emit(agent.index_stats()?),
-        ("archive", []) => {
+        ("federated", [task]) => emit(agent.federated(task).await?),
+        ("contributions", [task]) => emit(agent.contributions(task)?),
+        ("uncontribute", [id]) => Ok(agent.uncontribute(id)?),
+        ("archive" | "contribute", []) => {
+            let share = cmd == "contribute";
             let mut input = std::io::stdin().lock();
             let mut batch = Vec::new();
             let mut added = 0;
@@ -44,14 +58,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     batch.push(serde_json::from_slice(&line)?);
                 }
                 if batch.len() == 8192 || size == 0 && !batch.is_empty() {
-                    added += agent.archive(&batch)?;
+                    added += if share {
+                        agent.contribute(&batch)?
+                    } else {
+                        agent.archive(&batch)?
+                    };
                     batch.clear();
                 }
                 if size == 0 {
                     break;
                 }
             }
-            emit(serde_json::json!({"added":added,"index":agent.index_stats()?}))
+            emit(
+                serde_json::json!({"added":added,"index": if share {agent.contribution_stats()?} else {agent.index_stats()?}}),
+            )
         }
         ("semantic", [dir]) => emit(agent.enable_semantic(Path::new(dir))?),
         ("prepare", [task]) => emit(agent.prepare(task)?),

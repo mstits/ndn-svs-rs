@@ -1,11 +1,8 @@
 //! Encrypted storage and single-recipient delivery. The outer packet is
 //! authenticated before decryption. The enclosed memory remains signed.
 use super::*;
-use age::{
-    pq::{Identity, Recipient},
-    secrecy::ExposeSecret,
-};
 use base64::{Engine, engine::general_purpose::STANDARD};
+use protection::{NewKey, Recipient, STATE, TRANSFER, identity};
 use svs_v3_lab::unix;
 
 #[derive(Serialize, Deserialize)]
@@ -37,35 +34,14 @@ pub(super) struct Envelope {
     packet: String,
 }
 
-pub(crate) fn identity(dir: &Path) -> Result<Identity> {
-    let path = dir.join("vault.agekey");
-    let meta = fs::symlink_metadata(&path).map_err(|_| "vault identity missing")?;
-    if !meta.is_file() || meta.len() > 512 || meta.permissions().mode() & 0o077 != 0 {
-        return Err("invalid private vault identity");
-    }
-    let secret = Zeroizing::new(fs::read_to_string(&path).map_err(|_| "cannot read vault key")?);
-    secret.parse().map_err(|_| "bad vault identity")
-}
-fn create_key(dir: &Path) -> Result<Identity> {
-    let key = Identity::generate();
-    private_file(
-        &dir.join("vault.agekey"),
-        key.to_string().expose_secret().as_bytes(),
-    )?;
-    File::open(dir)
-        .and_then(|f| f.sync_all())
-        .map_err(|_| "cannot sync vault identity")?;
-    Ok(key)
-}
-pub(crate) fn create(dir: &Path) -> Result<()> {
-    let key = create_key(dir)?;
-    let bytes = age::encrypt(&key.to_public(), &encode(&State::default())?)
-        .map_err(|_| "cannot protect new profile")?;
-    private_file(&dir.join("state.age"), &bytes)
+pub(crate) fn create(dir: &Path, pending: NewKey) -> Result<()> {
+    let key = pending.store(dir)?;
+    let bytes = key.wrap(STATE, &encode(&State::default())?)?;
+    private_file(&dir.join("state.aes"), &bytes)
 }
 impl Agent {
     pub fn recipient(&self) -> Result<String> {
-        Ok(identity(&self.dir)?.to_public().to_string())
+        Ok(identity(&self.dir)?.public())
     }
 
     /// Explicit migration of a legacy plaintext state. An interrupted migration
@@ -76,18 +52,21 @@ impl Agent {
         let old = self.dir.join("state.json");
         if !self
             .dir
-            .join("state.age")
+            .join("state.aes")
             .try_exists()
             .map_err(|_| "cannot check vault")?
         {
+            if self.dir.join("state.age").exists() {
+                return Err("legacy age vault requires explicit upgrade to a new profile");
+            }
             let state: State = load(&old)?;
             if !self
                 .dir
-                .join("vault.agekey")
+                .join("vault.key")
                 .try_exists()
                 .map_err(|_| "cannot check vault key")?
             {
-                create_key(&self.dir)?;
+                NewKey::prepare(false)?.store(&self.dir)?;
             }
             self.write_state(&folder, &state)?;
         }
@@ -104,9 +83,9 @@ impl Agent {
         Ok(())
     }
     pub(crate) fn state(&self) -> Result<State> {
-        let path = self.dir.join("state.age");
+        let path = self.dir.join("state.aes");
         if !path.try_exists().map_err(|_| "cannot inspect vault")? {
-            if self.dir.join("vault.agekey").exists() {
+            if self.dir.join("vault.key").exists() {
                 return Err("encrypted state missing, check migration");
             }
             return load(&self.dir.join("state.json"));
@@ -120,10 +99,7 @@ impl Agent {
         if ciphertext.len() as u64 > MAX_FILE + 65536 {
             return Err("oversize vault");
         }
-        let raw = Zeroizing::new(
-            age::decrypt(&identity(&self.dir)?, &ciphertext)
-                .map_err(|_| "vault authentication failed")?,
-        );
+        let raw = identity(&self.dir)?.unwrap(STATE, &ciphertext)?;
         decode(&raw)
     }
     pub(crate) fn write_state(&self, folder: &File, s: &State) -> Result<()> {
@@ -133,8 +109,9 @@ impl Agent {
         }
         let key =
             identity(&self.dir).map_err(|_| "protected profile required, run ndn-agent protect")?;
-        let cipher =
-            age::encrypt(&key.to_public(), &clear).map_err(|_| "vault encryption failed")?;
+        let cipher = key
+            .wrap(STATE, &clear)
+            .map_err(|_| "vault encryption failed")?;
         let tmp = self.dir.join("state.next");
         if tmp
             .try_exists()
@@ -143,7 +120,7 @@ impl Agent {
             fs::remove_file(&tmp).map_err(|_| "cannot clear temporary state")?;
         }
         private_file(&tmp, &cipher)?;
-        fs::rename(tmp, self.dir.join("state.age"))
+        fs::rename(tmp, self.dir.join("state.aes"))
             .and_then(|_| folder.sync_all())
             .map_err(|_| "cannot commit encrypted state")
     }
@@ -174,8 +151,9 @@ impl Agent {
                 packet: STANDARD.encode(hex::decode(&item.wire).map_err(|_| "corrupt memory")?),
             };
             let clear = Zeroizing::new(encode(&envelope)?);
-            let cipher =
-                age::encrypt(&recipient, &clear).map_err(|_| "recipient encryption failed")?;
+            let cipher = recipient
+                .encrypt(TRANSFER, &clear)
+                .map_err(|_| "recipient encryption failed")?;
             let prefix = self.prefix(&self.config.name);
             let wire = packet::sign_data(
                 &generic_name(&format!("{prefix}/sealed/{handle}"))?,
@@ -241,9 +219,9 @@ impl Agent {
             &generic_name(&format!("{prefix}/KEY/agent"))?,
             &self.pin(from)?,
         )?;
-        let raw = Zeroizing::new(
-            age::decrypt(&identity(&self.dir)?, &cipher).map_err(|_| "not for this recipient")?,
-        );
+        let raw = identity(&self.dir)?
+            .decrypt(TRANSFER, &cipher)
+            .map_err(|_| "not for this recipient")?;
         let e: Envelope = decode(&raw)?;
         if e.recipient != self.config.name
             || e.issuer != from

@@ -52,6 +52,7 @@ export class Agent {
   remember(topic: string, text: string): Promise<Memory>;
   read(id: string): Promise<Memory>;
   recall(query: string): Promise<Search>;
+  federated(query: string): Promise<{context: Context; responded: string[]; unavailable: string[]; truncated: string[]}>;
   prepare(task: string): Promise<Context>;
   reputation(agent: string): Promise<Reputation>;
   receive(agent: string, handle: string): Promise<Memory>;

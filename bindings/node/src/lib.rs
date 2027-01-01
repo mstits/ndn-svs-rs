@@ -271,6 +271,15 @@ impl Agent {
         Ok(self.open()?.archive(&batch).map_err(Error::from_reason)? as u32)
     }
     #[napi]
+    pub async fn federated(&self, query: String) -> Result<serde_json::Value> {
+        Ok(serde_json::json!(
+            self.open()?
+                .federated(&query)
+                .await
+                .map_err(Error::from_reason)?
+        ))
+    }
+    #[napi]
     pub async fn discover(&self) -> Result<serde_json::Value> {
         self.open()?.discover().await.map_err(Error::from_reason)
     }

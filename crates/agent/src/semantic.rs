@@ -119,6 +119,43 @@ impl Agent {
         if query.len() > 2048 || strict && query.trim().is_empty() {
             return Err("expected a non-empty task up to 2048 bytes");
         }
+        let model = self.embeddings()?;
+        let vector = model
+            .as_ref()
+            .map(|m| m.encode_single(&query.to_lowercase()));
+        let archive = if !query.trim().is_empty() && self.has_index()? {
+            self.candidates(
+                query,
+                vector.as_deref().ok_or("archive requires semantic model")?,
+            )?
+        } else {
+            vec![]
+        };
+        // Neither the active vault nor its private archive participate in a served query.
+        let items = if self.shared {
+            BTreeMap::new()
+        } else {
+            self.state()?.items
+        };
+        let active = items.into_iter().map(|(key, item)| self.hit(&key, &item));
+        self.rank(
+            query,
+            active.chain(archive.into_iter().map(Ok)),
+            limit,
+            budget,
+            strict,
+        )
+    }
+
+    /// Re-score signed candidates locally, including those returned by other devices.
+    pub(crate) fn rank(
+        &self,
+        query: &str,
+        hits: impl IntoIterator<Item = Result<Hit>>,
+        limit: usize,
+        budget: usize,
+        strict: bool,
+    ) -> Result<Context> {
         let all = terms(query);
         if !query.trim().is_empty() && all.is_empty() {
             return Err("expected searchable terms");
@@ -141,43 +178,43 @@ impl Agent {
             .map(|m| m.encode_single(&query.to_lowercase()));
         let mut ranked = Vec::new();
         let mut skipped = 0;
-        let archive = if !query.trim().is_empty() && self.has_index()? {
-            self.candidates(
-                query,
-                vector.as_deref().ok_or("archive requires semantic model")?,
-            )?
-        } else {
-            vec![]
-        };
-        let active = self
-            .state()?
-            .items
-            .into_iter()
-            .map(|(key, item)| self.hit(&key, &item));
-        for found in active.chain(archive.into_iter().map(Ok)) {
+        let focused = model
+            .as_ref()
+            .filter(|_| !reduced.is_empty())
+            .map(|m| m.encode_single(&reduced.iter().cloned().collect::<Vec<_>>().join(" ")));
+        let mut seen = BTreeSet::new();
+        for found in hits {
             let Ok(hit) = found else {
                 skipped += 1;
                 continue;
             };
+            if !seen.insert(hit.id.clone()) {
+                continue;
+            }
             let title = terms(&hit.topic);
             let text = terms(&hit.untrusted_text);
             let top = keywords.intersection(&title).count();
             let body = keywords.intersection(&text).count();
             let exact = hit.topic.eq_ignore_ascii_case(query);
             let lexical = (top as f32 + 0.65 * body as f32) / keywords.len().max(1) as f32;
-            let semantic = if let (Some(m), Some(q)) = (&model, &vector) {
+            // Preserve the full sentence and compare a second view containing
+            // only content words. Titles help separate neighboring subjects.
+            let (semantic, agreement) = if let (Some(m), Some(q)) = (&model, &vector) {
                 let doc = m.encode_single(&format!("{}. {}", hit.topic, hit.untrusted_text));
-                cosine(q, &doc)
+                let sentence = cosine(q, &doc);
+                let focus = focused.as_ref().unwrap_or(q);
+                let core = cosine(focus, &doc);
+                let heading = cosine(focus, &m.encode_single(&hit.topic));
+                let context = 0.55 * sentence + 0.45 * core;
+                let score = context + 0.32 * (heading - context).max(0.);
+                (score, sentence.min(core))
             } else {
-                0.0
+                (0., 0.)
             };
-            if !exact
-                && !keywords.is_empty()
-                && semantic < MIN_SIM
-                && (lexical == 0.0 || strict && lexical < 0.3)
-            {
-                continue;
-            }
+            let accepted = exact
+                || keywords.is_empty()
+                || semantic >= MIN_SIM
+                || (lexical > 0. && (!strict || lexical >= 0.3));
             let score = if exact {
                 1.0
             } else if model.is_some() {
@@ -185,9 +222,12 @@ impl Agent {
             } else {
                 lexical.min(0.999)
             };
-            ranked.push((score, hit));
+            ranked.push((score, hit, accepted, agreement));
         }
-        ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
+        ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.id.cmp(&b.1.id)));
+        // Relax the absolute threshold only for a clear winner corroborated
+        // by both views. Ambiguous low scores never fill the remaining slots.
+        let runner_up = ranked.get(1).map_or(0., |r| r.0);
         let mut out = Context {
             mode: if model.is_some() { MODEL } else { "lexical" }.into(),
             evidence: vec![],
@@ -195,7 +235,10 @@ impl Agent {
             skipped,
             text_bytes: 0,
         };
-        for (score, h) in ranked {
+        for (position, (score, h, accepted, agreement)) in ranked.into_iter().enumerate() {
+            if !accepted && (position != 0 || agreement < 0.32 || score - runner_up < 0.04) {
+                continue;
+            }
             if out.evidence.len() >= limit {
                 break;
             }
