@@ -16,3 +16,26 @@ export class Sync {
   observe(wire: Buffer, now: bigint): void;
   poll(): Buffer | null;
 }
+
+export interface Memory {
+  id: string; uri: string; author: string; topic: string; untrusted_text: string;
+  packet_sha256: string; terms: string | null; acquired_at: number | null;
+}
+export interface Search { memories: Memory[]; skipped: number; unavailable: string[] }
+export interface Offer { id: string; topic: string; packet_sha256: string; terms: string; expires: number }
+export type Capability = "latency-review" | "word-count";
+export interface Card { agent: string; issued: number; capabilities: Capability[]; offers: Offer[] }
+export interface Outcome {
+  worker: string; job: string; skill: Capability; input_sha256: string;
+  grant_sha256: string; untrusted_result: unknown;
+}
+export class Agent {
+  constructor(home: string);
+  remember(topic: string, text: string): Promise<Memory>;
+  read(id: string): Promise<Memory>;
+  recall(query: string): Promise<Search>;
+  context(query: string): Promise<Search>;
+  discover(): Promise<{agents: Record<string, Card>; unavailable: string[]}>;
+  acquire(agent: string, id: string): Promise<Memory>;
+  delegate(agent: string, skill: Capability, id: string, job: string): Promise<Outcome>;
+}

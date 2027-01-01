@@ -136,12 +136,19 @@ pub async fn fetch_verified(
 /// against a trusted name and signer before using any part of it.
 pub async fn fetch_wire(socket: &Path, name: &[u8]) -> Result<Bytes> {
     let interest = packet::interest(name, LIFETIME_MS)?;
+    exchange_wire(socket, &interest).await
+}
+
+/// Exchange a pre-encoded Interest with a local forwarder. Authenticate the
+/// reply against the exact requested name and trusted key before consuming it.
+pub async fn exchange_wire(socket: &Path, interest: &[u8]) -> Result<Bytes> {
+    packet::interest_name(interest)?;
     let exchange = async {
         let mut stream = UnixStream::connect(socket)
             .await
             .map_err(|_| "forwarder unavailable")?;
         stream
-            .write_all(&interest)
+            .write_all(interest)
             .await
             .map_err(|_| "failed to send Interest")?;
         read_data(&mut stream).await

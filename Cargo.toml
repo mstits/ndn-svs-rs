@@ -26,7 +26,7 @@ tokio = { version = "1", features = ["rt"] }
 ndn-svs-core = { git = "https://github.com/Quarmire/ndn-rs", rev = "00b46023f1c380904c43bc1d2be5a43f523dcfcb" }
 
 [workspace]
-members = ["bindings/python", "bindings/node", "crates/catalog"]
+members = ["bindings/python", "bindings/node", "crates/catalog", "crates/agent"]
 resolver = "3"
 
 [features]

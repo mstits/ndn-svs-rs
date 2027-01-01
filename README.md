@@ -27,6 +27,57 @@ The [lab discovery schema](src/discovery.rs) binds an ephemeral Ed25519 pin to o
 
 The packet API encodes typed SegmentNameComponents and signs FinalBlockId inside MetaInfo. Use a trusted manifest to choose the expected final index, byte count and object digest. Each segment must pass verification before reassembly. The host limits requests and checks the reassembled bytes.
 
+## Agent memory and exchange
+
+[The ndn-agent crate](crates/agent/src/lib.rs) implements a local profile, signed memory, discovery, controlled sharing and delegated computations. It includes a Rust binary. The [lab](https://github.com/mstits/ndn-agent-lab#try-it-in-one-command) provides a one-command local demonstration, native Python and Node clients and a Mac-to-Linux test.
+
+```sh
+cargo build --locked -p ndn-agent
+dir="$(mktemp -d)/reviewer"
+target/debug/ndn-agent init "$dir" reviewer /example/fleet
+printf '%s' 'Check relay Delta' | target/debug/ndn-agent remember "$dir" 'Shift log'
+target/debug/ndn-agent recall "$dir" relay
+```
+
+```rust
+use ndn_agent::Agent;
+use std::path::Path;
+
+fn lookup(dir: &Path) -> ndn_agent::Result<()> {
+    let agent = Agent::open(dir)?;
+    for item in agent.recall("relay")?.memories {
+        println!("{} {}", item.uri, item.packet_sha256);
+    }
+    Ok(())
+}
+```
+
+**Local memory.** Identical notes under one identity reuse the same content-derived name. A different body creates a new immutable entry. Each read verifies the name, signature and identity. Keyword search prioritizes exact topics and title matches. Results include up to five matches and a count of invalid or untrusted records skipped. Inventory lists all valid entries. `forget DIRECTORY ID` removes a local record and any active listing for it. Previously distributed copies persist.
+
+**Trust and discovery.** Initialize each profile separately. Keep the generated name, root, key and private directory. Exchange public pins through a trusted channel. An operator can edit `agent.json` to add the following fields to a reviewer. Both parties must use the same root, with forwarder routes to each serving agent. Reopen Rust handles after a policy edit. The service and language adapters reload on each request.
+
+```json
+{
+  "socket": "/absolute/path/to/ndnd.sock",
+  "peers": {
+    "analyst": {
+      "public_key": "REPLACE_WITH_ANALYST_PUBLIC_KEY_HEX",
+      "catalog": true,
+      "delegate": true,
+      "auto_topics": ["Harbor latency"]
+    }
+  }
+}
+```
+
+On the analyst side, set its own socket, `publish` to true, `capabilities` to `["latency-review", "word-count"]` and add a `reviewer` peer with its own public pin and `accept_jobs` set to true. Start `ndn-agent serve DIRECTORY` and route its prefix through NDNd. [The working example](https://github.com/mstits/ndn-agent-lab/blob/main/agent_trial.py) provisions two isolated forwarders. Directory Interests carry a fresh random challenge. The response must match the exact name, expected public key and time window. Synchronize clocks to within ten seconds. Each side can trust up to twelve peers.
+
+**Free exchange.** The operator runs `ndn-agent publish DIRECTORY ID SECONDS` to list one local item for up to 24 hours and `withdraw DIRECTORY ID` to stop listing it. This lab uses a single free attribution policy, `free-attribution-v1`. A reader retains the source author, exact URI and digest with any use. The consumer checks a signed offer and the original Data, then saves both for historical recall. Withdrawal blocks new acquisition through this workflow. Removing the publisher pin excludes prior imports from subsequent reads. Listing names, topic titles and published text can be visible to other network participants. Only share data suitable for that exposure. There is no payment, licensing enforcement or global registry.
+
+**Scoped jobs.** `delegate DIRECTORY WORKER SKILL ID JOB` signs a 120-second grant binding the worker, operation, previously acquired memory and packet digest. The Interest carries this grant in its application parameters. The worker independently validates the signer, grant, active listing and capability. It can count words or classify three synthetic latency readings in milliseconds against a 100 ms threshold. It records the signed response before answering. Identical retries reuse that response. Never reuse a job label for another request. The operations cannot run scripts, spend money or act on private notes.
+
+**Storage limits.** The profile uses a private directory, file locking, file sync and atomic replacement. It keeps a raw signing seed on disk with owner-only permissions. The state file is plaintext. Protect the directory, backups and local policy. This small deployment supports 256 memories, 12 concurrent offers, 256 outgoing job labels and 512 results in at most 16 MiB. Search scans and verifies local records. It is lexical, with no embedding service. There is no external rollback protection, automated key rotation or credential distribution for this profile. The rotating certificate peer below is a separate experiment.
+
 ## Continuous native peer
 
 ```sh

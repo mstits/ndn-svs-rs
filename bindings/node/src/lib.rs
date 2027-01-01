@@ -178,3 +178,80 @@ impl Sync {
             .map(|b| b.to_vec().into()))
     }
 }
+
+#[napi]
+pub struct Agent {
+    home: std::path::PathBuf,
+}
+
+impl Agent {
+    fn open(&self) -> Result<ndn_agent::Agent> {
+        ndn_agent::Agent::open(&self.home).map_err(Error::from_reason)
+    }
+}
+#[napi]
+impl Agent {
+    #[napi(constructor)]
+    pub fn new(home: String) -> Result<Self> {
+        let agent = Self { home: home.into() };
+        agent.open()?;
+        Ok(agent)
+    }
+    #[napi]
+    pub async fn remember(&self, topic: String, text: String) -> Result<serde_json::Value> {
+        Ok(serde_json::json!(
+            self.open()?
+                .remember(&topic, &text)
+                .map_err(Error::from_reason)?
+        ))
+    }
+    #[napi]
+    pub async fn read(&self, id: String) -> Result<serde_json::Value> {
+        Ok(serde_json::json!(
+            self.open()?.read(&id).map_err(Error::from_reason)?
+        ))
+    }
+    #[napi]
+    pub async fn recall(&self, query: String) -> Result<serde_json::Value> {
+        Ok(serde_json::json!(
+            self.open()?.recall(&query).map_err(Error::from_reason)?
+        ))
+    }
+    #[napi]
+    pub async fn context(&self, query: String) -> Result<serde_json::Value> {
+        Ok(serde_json::json!(
+            self.open()?
+                .context(&query)
+                .await
+                .map_err(Error::from_reason)?
+        ))
+    }
+    #[napi]
+    pub async fn discover(&self) -> Result<serde_json::Value> {
+        self.open()?.discover().await.map_err(Error::from_reason)
+    }
+    #[napi]
+    pub async fn acquire(&self, agent: String, id: String) -> Result<serde_json::Value> {
+        Ok(serde_json::json!(
+            self.open()?
+                .acquire(&agent, &id)
+                .await
+                .map_err(Error::from_reason)?
+        ))
+    }
+    #[napi]
+    pub async fn delegate(
+        &self,
+        agent: String,
+        skill: String,
+        id: String,
+        job: String,
+    ) -> Result<serde_json::Value> {
+        Ok(serde_json::json!(
+            self.open()?
+                .delegate(&agent, &skill, &id, &job)
+                .await
+                .map_err(Error::from_reason)?
+        ))
+    }
+}

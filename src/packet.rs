@@ -228,6 +228,28 @@ pub fn generic_name(uri: &str) -> Result<Bytes> {
     finish(name)
 }
 
+/// Inverse of generic_name. Reject typed, escaped or ambiguous names.
+pub fn generic_uri(name: &[u8]) -> Result<String> {
+    let mut parts = TlvReader::new(name_value(name)?);
+    let mut uri = String::new();
+    while !parts.is_empty() {
+        uri.push('/');
+        uri.push_str(std::str::from_utf8(&take(&mut parts, 8)?).map_err(|_| "non-UTF8 component")?);
+    }
+    if generic_name(&uri)?.as_ref() != name {
+        return Err("ambiguous name");
+    }
+    Ok(uri)
+}
+
+/// Extract a routing hint only. Callers must validate parameters and policy.
+pub fn interest_name(wire: &[u8]) -> Result<Bytes> {
+    let body = unwrap_tlv(wire, INTEREST)?;
+    let mut reader = TlvReader::new(body.clone());
+    check_name(&take(&mut reader, NAME)?)?;
+    Ok(body.slice(..reader.position()))
+}
+
 /// Match the unsigned Interest subset supported by the repository.
 pub fn exact_interest_name(wire: &[u8]) -> Option<Bytes> {
     let fields = unwrap_tlv(wire, INTEREST).ok()?;

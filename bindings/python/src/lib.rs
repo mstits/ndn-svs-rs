@@ -160,5 +160,83 @@ fn ndn_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(verify_segment, m)?)?;
     m.add_function(wrap_pyfunction!(issue_certificate, m)?)?;
     m.add_class::<Sync>()?;
+    m.add_class::<Agent>()?;
     Ok(())
+}
+
+/// A private profile shared with native Rust, Node and MCP clients.
+#[pyclass]
+struct Agent {
+    home: std::path::PathBuf,
+}
+
+impl Agent {
+    fn invoke<T: serde::Serialize, F: Future<Output = ndn_agent::Result<T>> + Send>(
+        &self,
+        py: Python<'_>,
+        work: F,
+    ) -> PyResult<Py<PyAny>> {
+        let raw = py
+            .detach(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|_| "runtime unavailable")?;
+                let output = runtime.block_on(work)?;
+                serde_json::to_string(&output).map_err(|_| "encoding failed")
+            })
+            .map_err(value_error)?;
+        Ok(py.import("json")?.call_method1("loads", (raw,))?.unbind())
+    }
+}
+
+#[pymethods]
+impl Agent {
+    #[new]
+    fn new(home: std::path::PathBuf) -> PyResult<Self> {
+        ndn_agent::Agent::open(&home).map_err(value_error)?;
+        Ok(Self { home })
+    }
+    fn remember(&self, py: Python<'_>, topic: &str, text: &str) -> PyResult<Py<PyAny>> {
+        self.invoke(py, async {
+            ndn_agent::Agent::open(&self.home)?.remember(topic, text)
+        })
+    }
+    fn read(&self, py: Python<'_>, id: &str) -> PyResult<Py<PyAny>> {
+        self.invoke(py, async { ndn_agent::Agent::open(&self.home)?.read(id) })
+    }
+    fn recall(&self, py: Python<'_>, query: &str) -> PyResult<Py<PyAny>> {
+        self.invoke(py, async {
+            ndn_agent::Agent::open(&self.home)?.recall(query)
+        })
+    }
+    fn context(&self, py: Python<'_>, query: &str) -> PyResult<Py<PyAny>> {
+        self.invoke(py, async {
+            ndn_agent::Agent::open(&self.home)?.context(query).await
+        })
+    }
+    fn discover(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        self.invoke(py, async {
+            ndn_agent::Agent::open(&self.home)?.discover().await
+        })
+    }
+    fn acquire(&self, py: Python<'_>, agent: &str, id: &str) -> PyResult<Py<PyAny>> {
+        self.invoke(py, async {
+            ndn_agent::Agent::open(&self.home)?.acquire(agent, id).await
+        })
+    }
+    fn delegate(
+        &self,
+        py: Python<'_>,
+        agent: &str,
+        skill: &str,
+        id: &str,
+        job: &str,
+    ) -> PyResult<Py<PyAny>> {
+        self.invoke(py, async {
+            ndn_agent::Agent::open(&self.home)?
+                .delegate(agent, skill, id, job)
+                .await
+        })
+    }
 }
