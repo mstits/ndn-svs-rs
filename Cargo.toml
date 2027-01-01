@@ -7,6 +7,8 @@ default-run = "svs-v3-lab"
 
 [dependencies]
 sha2 = "0.10"
+hkdf = { version = "0.12", optional = true }
+hmac = { version = "0.12", optional = true }
 ed25519-dalek = { version = "2.2", features = ["pkcs8"] }
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 zeroize = "1"
@@ -28,7 +30,7 @@ members = ["bindings/python", "bindings/node", "crates/catalog"]
 resolver = "3"
 
 [features]
-unix-client = ["dep:tokio"]
+unix-client = ["dep:tokio", "dep:hkdf", "dep:hmac"]
 
 [dependencies.tokio]
 version = "1"

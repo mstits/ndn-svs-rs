@@ -1,16 +1,19 @@
 //! Continuous producer/consumer. Stdio is restricted to local lifecycle,
 //! certificate enrollment and counters. Publications only travel over NDNd.
+mod journal;
 use bytes::Bytes;
+use journal::Journal;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashMap},
     fs,
-    io::{self, BufRead, Write},
+    io::{self, BufRead, Read, Write},
     path::{Path, PathBuf},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use svs_v3_lab::{
+    access::Access,
     certificate::{self as cert, Certificate},
     packet::{self, generic_name},
     stream::{self, Group, slot},
@@ -45,15 +48,26 @@ struct Signing {
     cert: Option<Certificate>,
 }
 impl Signing {
-    fn enroll(id: u64) -> Result<Self> {
-        let mut seed = Zeroizing::new([0; 32]);
-        getrandom::fill(seed.as_mut()).map_err(|_| "no signing key entropy")?;
-        emit(json!({"enroll":id,"pin":hex::encode(packet::public_key(seed.as_ref())?)}))?;
-        Ok(Self {
+    fn make(id: u64, journal: Option<&Journal>, request: bool) -> Result<Self> {
+        let seed = if let Some(j) = journal {
+            j.seed(id)?
+        } else {
+            let mut s = Zeroizing::new([0; 32]);
+            getrandom::fill(s.as_mut()).map_err(|_| "no signing key entropy")?;
+            s
+        };
+        let key = Self {
             id,
             seed,
             cert: None,
-        })
+        };
+        if request {
+            key.request()?;
+        }
+        Ok(key)
+    }
+    fn request(&self) -> Result<()> {
+        emit(json!({"enroll":self.id,"pin":hex::encode(packet::public_key(self.seed.as_ref())?)}))
     }
 }
 
@@ -80,6 +94,9 @@ struct Peer {
     prefix: Bytes,
     anchor: [u8; 32],
     members: Vec<Member>,
+    access: Access,
+    heads: BTreeMap<String, Value>,
+    view: Option<PathBuf>,
     me: usize,
     boot: u64,
     span: u64,
@@ -90,6 +107,8 @@ struct Peer {
     drop_next: bool,
     dropped: u64,
     directory: PathBuf,
+    journal: Option<Journal>,
+    replayed: u64,
     requests: HashMap<Bytes, Pending>,
     period: Duration,
     next: Instant,
@@ -105,11 +124,13 @@ struct Peer {
 impl Peer {
     fn open(socket: &Path, args: &[String]) -> Result<Self> {
         let root = args[0].clone();
-        let roles: Vec<_> = args[1].split(',').collect();
-        let me = roles
-            .iter()
-            .position(|&r| r == args[2])
-            .ok_or("unknown role")?;
+        let mut roles: Vec<_> = args[1].split(',').collect();
+        let access = Access::new(&roles);
+        // An enrolled candidate can receive controls but cannot participate before admission.
+        let me = roles.iter().position(|&r| r == args[2]).unwrap_or_else(|| {
+            roles.push(&args[2]);
+            roles.len() - 1
+        });
         let boot = args[3].parse()?;
         let span = args[4].parse()?;
         let ms = args[5].parse()?;
@@ -121,6 +142,9 @@ impl Peer {
             .map_err(|_| "invalid trust anchor")?;
         let mut members = vec![];
         for role in roles {
+            if role.len() > 48 || ["KEY", "control", "samples"].contains(&role) {
+                return Err("reserved role".into());
+            }
             cert::key(&root, role, 1)?;
             members.push(Member {
                 role: role.into(),
@@ -129,17 +153,42 @@ impl Peer {
                 waiting: None,
             });
         }
-        let names = members.iter().map(|m| m.name.clone()).collect::<Vec<_>>();
+        let names = members
+            .iter()
+            .filter(|m| access.active.contains(&m.role))
+            .map(|m| m.name.clone())
+            .collect::<Vec<_>>();
         let state = Group::new(boot, &names)?;
         let group = generic_name(&format!("{root}/samples"))?;
         let prefix = stream::sync_name(&group)?;
-        let directory = socket
-            .parent()
-            .ok_or("missing directory")?
-            .join(format!("journal-{me}"));
+        let scratch = socket.parent().ok_or("missing directory")?;
+        let mut journal = if let Some(path) = args.get(7) {
+            let mut secret = Zeroizing::new([0; 32]);
+            io::stdin().lock().read_exact(secret.as_mut())?;
+            let binding = json!([&root, &args[1], &args[2], boot, span, &args[6]]);
+            Some(Journal::open(
+                Path::new(path),
+                &secret,
+                binding.to_string().as_bytes(),
+            )?)
+        } else {
+            None
+        };
+        let directory = if journal.is_some() {
+            let mut suffix = [0; 12];
+            getrandom::fill(&mut suffix).map_err(|_| "no scratch entropy")?;
+            scratch.join(format!("restored-{}", hex::encode(suffix)))
+        } else {
+            scratch.join(format!("journal-{me}"))
+        };
         fs::create_dir(&directory)?;
-        let key = Signing::enroll(1)?;
-        Ok(Self {
+        let key = Signing::make(1, journal.as_ref(), false)?;
+        let mut peer = Self {
+            journal: None,
+            view: None,
+            heads: BTreeMap::new(),
+            access,
+            replayed: 0,
             root,
             group,
             prefix,
@@ -165,19 +214,189 @@ impl Peer {
             announcements: 0,
             received: 0,
             served: 0,
-        })
+        };
+        if let Some(j) = journal.as_mut() {
+            peer.replayed = j.replay(|at, wire| peer.recover(at, wire))?;
+            let active = slot(peer.produced.max(1), peer.span)?;
+            peer.key = Signing::make(active, Some(j), false)?;
+            let keys = std::mem::take(&mut peer.members[me].certs);
+            for (id, c) in keys {
+                if id < active {
+                    continue;
+                }
+                let mut key = Signing::make(id, Some(j), false)?;
+                if packet::public_key(key.seed.as_ref())? != *c.pin(now())? {
+                    return Err("restored key mismatch".into());
+                }
+                key.cert = Some(c);
+                if id == active {
+                    peer.key = key;
+                } else {
+                    peer.reserve.insert(id, key);
+                }
+            }
+            if peer.active() && peer.produced > 0 {
+                peer.engine.publish(&peer.state.vector()?, now())?;
+            }
+        }
+        peer.journal = journal;
+        peer.view = args.get(7).map(|dir| Path::new(dir).join("view.json"));
+        peer.write_view()?;
+        if peer.key.cert.is_some() {
+            emit(
+                json!({"ready":true,"replayed":peer.replayed,"generation":peer.key.id+peer.reserve.len() as u64}),
+            )?;
+        } else {
+            peer.key.request()?;
+        }
+        Ok(peer)
     }
 
     fn path(&self, name: &[u8]) -> PathBuf {
         self.directory.join(hex::encode(Sha256::digest(name)))
     }
 
-    // Immutable, per-run spool. No cursor can advance after a failed write.
-    fn save(&self, name: &[u8], wire: &[u8]) -> Result<()> {
+    fn write_view(&self) -> Result<()> {
+        if let Some(path) = &self.view {
+            let tmp = path.with_extension("next");
+            let view = json!({"root":self.root,"anchor":hex::encode(self.anchor),"active":self.active(),
+                "boot":self.boot,"span":self.span,"revision":self.access.revision,
+                "members":self.access.active,"revoked":self.access.revoked,"heads":self.heads});
+            fs::write(&tmp, serde_json::to_vec(&view)?)?;
+            fs::rename(tmp, path)?;
+        }
+        Ok(())
+    }
+
+    fn commit(&mut self, i: usize, seq: u64, wire: &[u8], local: bool) -> Result<()> {
+        let m = &self.members[i];
+        self.state.commit(&m.name, seq, wire, local)?;
+        self.heads.insert(
+            m.role.clone(),
+            json!({"seq":seq,"digest":hex::encode(Sha256::digest(wire))}),
+        );
+        self.write_view()
+    }
+
+    fn apply(&mut self, next: Access, wire: &[u8]) -> Result<()> {
+        // Invalidate the local read index before committing a policy change.
+        // A crash in this window leaves readers closed until recovery.
+        if let Some(path) = &self.view {
+            fs::remove_file(path)?;
+        }
+        if let Some(j) = &mut self.journal {
+            j.append(wire)?;
+        }
+        for role in &next.active {
+            if !self.members.iter().any(|m| &m.role == role) {
+                self.members.push(Member {
+                    role: role.clone(),
+                    name: generic_name(&format!("{}/{role}", self.root))?,
+                    certs: BTreeMap::new(),
+                    waiting: None,
+                });
+            }
+        }
+        self.access = next;
+        self.heads
+            .retain(|role, _| self.access.active.contains(role));
+        self.requests.clear();
+        for m in &mut self.members {
+            m.waiting = None;
+        }
+        let names = self
+            .members
+            .iter()
+            .filter(|m| self.access.active.contains(&m.role))
+            .map(|m| m.name.clone())
+            .collect::<Vec<_>>();
+        self.state.reconfigure(&names)?;
+        self.engine = Sync::new(1200)?;
+        if self.produced > 0 && self.active() {
+            self.engine.publish(&self.state.vector()?, now())?;
+        }
+        self.write_view()
+    }
+
+    fn active(&self) -> bool {
+        self.access.active.contains(&self.members[self.me].role)
+    }
+
+    fn serve_allowed(&self, data: &[u8]) -> Result<bool> {
+        let (name, locator) = stream::hints(data)?;
+        for m in &self.members {
+            if let Ok(id) = cert::generation(&locator, &m.name)
+                .or_else(|_| cert::certificate_id(&name, &m.name))
+            {
+                return Ok(self.access.allows(&m.role, id));
+            }
+        }
+        Ok(false)
+    }
+
+    fn recover(&mut self, at: u64, wire: &[u8]) -> Result<()> {
+        let (name, locator) = stream::hints(wire)?;
+        if name
+            == generic_name(&format!(
+                "{}/control/{}",
+                self.root,
+                self.access.revision + 1
+            ))?
+        {
+            let next = self
+                .access
+                .advance(&self.root, self.boot, &self.anchor, wire)?;
+            return self.apply(next, wire);
+        }
+        for (i, member) in self.members.iter_mut().enumerate() {
+            if let Ok(id) = cert::certificate_id(&name, &member.name) {
+                let c = cert::verify(wire, &self.root, &member.role, id, &self.anchor, at)?;
+                member.certs.insert(id, c);
+                return self.cache(&name, wire);
+            }
+            if let Ok(id) = cert::generation(&locator, &member.name) {
+                let seq = self
+                    .state
+                    .status(&member.name)?
+                    .1
+                    .checked_add(1)
+                    .ok_or("sequence overflow")?;
+                if !self.access.allows(&member.role, id)
+                    || slot(seq, self.span)? != id
+                    || packet::publication_name(&member.name, &self.group, self.boot, seq)? != name
+                {
+                    return Err("non-contiguous or misnamed record".into());
+                }
+                let pin = member
+                    .certs
+                    .get(&id)
+                    .ok_or("missing historical certificate")?
+                    .pin(at)?;
+                packet::verify_data(wire, &name, &locator, pin)?;
+                self.commit(i, seq, wire, true)?;
+                if i == self.me {
+                    self.produced = seq;
+                }
+                return self.cache(&name, wire);
+            }
+        }
+        Err("journal contains unknown member".into())
+    }
+
+    fn cache(&self, name: &[u8], wire: &[u8]) -> Result<()> {
         let mut file = fs::File::create_new(self.path(name))?;
         file.write_all(wire)?;
-        file.sync_data()?;
+        if self.journal.is_none() {
+            file.sync_data()?;
+        }
         Ok(())
+    }
+
+    fn save(&mut self, name: &[u8], wire: &[u8]) -> Result<()> {
+        if let Some(j) = self.journal.as_mut() {
+            j.append(wire)?;
+        }
+        self.cache(name, wire)
     }
 
     // Enroll a bounded reserve while the site is online. During a link
@@ -185,7 +404,8 @@ impl Peer {
     fn prepare(&mut self) -> Result<()> {
         while self.reserve.len() < 10 {
             let id = self.key.id + 1 + self.reserve.len() as u64;
-            self.reserve.insert(id, Signing::enroll(id)?);
+            self.reserve
+                .insert(id, Signing::make(id, self.journal.as_ref(), true)?);
         }
         Ok(())
     }
@@ -213,11 +433,14 @@ impl Peer {
     fn publish(&mut self) -> Result<()> {
         let seq = self.produced.checked_add(1).ok_or("sequence exhausted")?;
         let id = slot(seq, self.span)?;
+        if !self.access.allows(&self.members[self.me].role, id) {
+            return Ok(());
+        }
         if self.key.id != id {
             // Previous private seed is zeroized. Original signed packets stay available.
             self.key = match self.reserve.remove(&id) {
                 Some(key) => key,
-                None => Signing::enroll(id)?,
+                None => Signing::make(id, self.journal.as_ref(), true)?,
             };
         }
         let Some(own) = &self.key.cert else {
@@ -229,8 +452,11 @@ impl Peer {
         let key = cert::key(&self.root, &me.role, id)?;
         let mut sample = [0u8; 16];
         getrandom::fill(&mut sample).map_err(|_| "no observation entropy")?;
-        let payload =
-            json!({"publisher":me.role,"sequence":seq,"sample":hex::encode(sample)}).to_string();
+        let payload = json!({
+            "publisher":me.role,"sequence":seq,"sample":hex::encode(sample),
+            "simulated":true, "latencyMs":[33+sample[0]%25,39+sample[1]%21,110+sample[2]%71]
+        })
+        .to_string();
         let wire = packet::sign_data(
             &name,
             &key,
@@ -239,7 +465,7 @@ impl Peer {
             60000,
         )?;
         self.save(&name, &wire)?;
-        self.state.commit(&me.name, seq, &wire, true)?;
+        self.commit(self.me, seq, &wire, true)?;
         self.produced = seq;
         self.engine.publish(&self.state.vector()?, now())?;
         self.next = Instant::now() + self.period;
@@ -248,6 +474,9 @@ impl Peer {
 
     fn observe(&mut self, index: usize, id: u64, data: Bytes) -> Result<()> {
         let peer = &mut self.members[index];
+        if !self.access.allows(&peer.role, id) {
+            return Err("unauthorized sync signer".into());
+        }
         let (known, _, _) = self.state.status(&peer.name)?;
         if known > 0 && id < slot(known, self.span)? {
             return Err("retired sync signer".into());
@@ -284,11 +513,14 @@ impl Peer {
 
     fn plan(&mut self) -> Result<()> {
         for (i, m) in self.members.iter().enumerate() {
-            if i == self.me {
+            if i == self.me || !self.access.active.contains(&m.role) {
                 continue;
             }
             let next = self.state.pending(&m.name)?;
-            let need = next.map(|n| slot(n, self.span)).transpose()?;
+            let need = next
+                .map(|n| slot(n, self.span))
+                .transpose()?
+                .filter(|id| self.access.allows(&m.role, *id));
             // An out-of-order advertisement can replace a previous lookup hint.
             // Keep at most the latest hint and the next historical generation.
             let hint = m.waiting.as_ref().map(|(g, _)| *g);
@@ -328,6 +560,9 @@ impl Peer {
         match p.kind {
             Request::Certificate(i, id) => {
                 let m = &self.members[i];
+                if !self.access.allows(&m.role, id) {
+                    return Err("unauthorized certificate".into());
+                }
                 let issued = cert::verify(wire, &self.root, &m.role, id, &self.anchor, now())?;
                 if m.certs
                     .values()
@@ -353,11 +588,14 @@ impl Peer {
                 }
                 let m = &self.members[i];
                 let id = slot(seq, self.span)?;
+                if !self.access.allows(&m.role, id) {
+                    return Err("unauthorized publication".into());
+                }
                 let key = cert::key(&self.root, &m.role, id)?;
                 let pin = m.certs.get(&id).ok_or("missing certificate")?.pin(now())?;
                 packet::verify_data(wire, &name, &key, pin)?;
                 self.save(&name, wire)?;
-                self.state.commit(&m.name, seq, wire, false)?;
+                self.commit(i, seq, wire, false)?;
                 self.requests.remove(&name);
             }
         }
@@ -365,10 +603,14 @@ impl Peer {
     }
 
     async fn tick(&mut self, tx: &mut OwnedWriteHalf) -> Result<()> {
+        if !self.active() {
+            return Ok(());
+        }
         if self.running && Instant::now() >= self.next {
             self.publish()?;
         }
         if self.produced > 0
+            && self.access.allows(&self.members[self.me].role, self.key.id)
             && let Some(own) = &self.key.cert
             && let Some(v) = self.engine.poll()?
         {
@@ -399,10 +641,16 @@ impl Peer {
         token: Option<Bytes>,
         tx: &mut OwnedWriteHalf,
     ) -> Result<()> {
+        if !self.active() {
+            return Ok(());
+        }
         if wire.first() == Some(&5) {
             if let Some(name) = packet::exact_interest_name(&wire) {
                 match fs::read(self.path(&name)) {
                     Ok(data) => {
+                        if !self.serve_allowed(&data)? {
+                            return Ok(());
+                        }
                         unix::reply(tx, token, &data).await?;
                         self.served += 1;
                     }
@@ -426,6 +674,9 @@ impl Peer {
     fn report(&self) -> Result<()> {
         let mut all = BTreeMap::new();
         for (i, m) in self.members.iter().enumerate() {
+            if !self.access.active.contains(&m.role) {
+                continue;
+            }
             let (advertised, delivered, digest) = self.state.status(&m.name)?;
             let certs = if i == self.me {
                 slot(self.produced.max(1), self.span)?
@@ -435,7 +686,7 @@ impl Peer {
             all.insert(&m.role,json!({"advertised":advertised,"delivered":delivered,"digest":digest,"certificates":certs}));
         }
         emit(
-            json!({"status":all,"announcementCount":self.announcements,"received":self.received,
+            json!({"replayed":self.replayed,"status":all,"announcementCount":self.announcements,"received":self.received,
             "standby":self.reserve.values().filter(|k|k.cert.is_some()).count(),"dropped":self.dropped,
             "pending":self.requests.len(),"rejected":self.rejected,"served":self.served,"retries":self.retries}),
         )
@@ -451,8 +702,8 @@ enum Event {
 
 async fn run() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.len() != 8 {
-        return Err("expected SOCKET ROOT ROLES ROLE BOOT SPAN PERIOD_MS AUTHORITY_PIN".into());
+    if !(8..=9).contains(&args.len()) {
+        return Err("expected SOCKET ROOT ROLES ROLE BOOT SPAN PERIOD_MS AUTHORITY_PIN [PRIVATE_STATE_DIRECTORY]".into());
     }
     let path = Path::new(&args[0]);
     let (mut input, mut output) = UnixStream::connect(path).await?.into_split();
@@ -492,6 +743,17 @@ async fn run() -> Result<()> {
                 "drop-next" => peer.drop_next = true,
                 "status" => peer.report()?,
                 "stop" => break,
+                cmd if cmd.starts_with("control ") => {
+                    let wire = hex::decode(&cmd[8..]).unwrap_or_default();
+                    let change = peer
+                        .access
+                        .advance(&peer.root, peer.boot, &peer.anchor, &wire);
+                    let accepted = change.is_ok();
+                    if let Ok(next) = change {
+                        peer.apply(next, &wire)?;
+                    }
+                    emit(json!({"policy":peer.access.revision,"accepted":accepted}))?;
+                }
                 _ => {
                     let (id, wire) = cmd
                         .strip_prefix("cert ")

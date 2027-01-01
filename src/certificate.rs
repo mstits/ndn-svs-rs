@@ -177,6 +177,25 @@ pub fn verify(
     Ok(cert)
 }
 
+/// Decode a certificate lookup hint relative to an enrolled identity.
+/// The caller must still verify the full issuer signature and expected name.
+pub fn certificate_id(wire_name: &[u8], identity: &[u8]) -> Result<u64> {
+    let name = name_value(wire_name)?;
+    let base = name_value(identity)?;
+    if !name.starts_with(&base) {
+        return Err("different identity");
+    }
+    let mut r = TlvReader::new(name.slice(base.len()..));
+    if take(&mut r, 8)?.as_ref() != b"KEY" {
+        return Err("not a certificate");
+    }
+    let raw = take(&mut r, 8)?;
+    std::str::from_utf8(&raw)
+        .map_err(|_| "bad key id")?
+        .parse()
+        .map_err(|_| "bad key id")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

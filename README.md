@@ -34,11 +34,29 @@ cargo build --locked --features unix-client --bin ndn-peer
 cargo test --locked --workspace --all-features
 ```
 
-The [Rust peer](src/bin/peer/main.rs) has a producer, consumer and Sync engine on a single private NDNd face. Use [the lab launcher](https://github.com/mstits/ndn-agent-lab#continuous-publishers-and-partitions) to provide a dedicated socket, routes, run membership, enrollment and an independent verifier. The peer requires no Python or JavaScript runtime. Its control pipe handles enrollment, timing and counters.
+The [Rust peer](src/bin/peer/main.rs) has a producer, consumer and Sync engine on a single private NDNd face. Use [the lab launcher](https://github.com/mstits/ndn-agent-lab#continuous-publishers-and-partitions) to provide a dedicated socket, routes, run membership, enrollment and an independent verifier. The peer requires no Python or JavaScript runtime. Its control pipe handles enrollment, signed membership changes, timing and counters.
 
 The [group module](src/stream.rs) binds typed version 3 Sync Interests to their application parameters. It accepts progress only from the corresponding authenticated publisher. A claimed third-party sequence can echo previously verified announcements. The consumer fetches exact names independently per publisher. A contiguous delivery cursor and a rolling digest advance after verification and a successful spool write. Retries preserve holes until the missing Data arrives.
 
 The [certificate profile](src/certificate.rs) supports [NDN v0.3 certificates](https://docs.named-data.net/NDN-packet-spec/current/certificate.html) with KEY content, Ed25519 SubjectPublicKeyInfo, a named issuer and UTC ValidityPeriod. The authority pin, group epoch and number of sequences per signing generation are provisioned out of band. Certificates use `/<run>/<role>/KEY/<generation>/issuer/v=<generation>`. A retired generation remains usable only to verify its historical range while the certificate is valid. A fresh group name prevents key identifier collisions across runs. Each link also uses fresh TLS identities independently of publisher rotation.
+
+### Recovery and group changes
+
+```text
+ndn-peer SOCKET ROOT ROLES ROLE BOOT SPAN PERIOD_MS AUTHORITY_PIN [PRIVATE_STATE_DIRECTORY]
+```
+
+With a private state directory, supply 32 random bytes to stdin before the first line of commands. Preserve these bytes per peer in a separate trusted supervisor. Use the same directory, initial role list, role, namespace, epoch, key span and authority on restart. The [journal](src/bin/peer/journal.rs) takes an exclusive lock, derives separate authentication and signing keys, syncs packet records and atomically replaces a checkpoint covering the committed prefix. It verifies that prefix before replay and discards an incomplete tail. Recovery checks the original names, certificates and signatures at commit time, reconstructs the spool and resumes contiguous delivery. The next publication uses a fresh sequence. An expired active certificate prevents resumption.
+
+The directory holds plain signed packets, timestamps, a checkpoint and a replaceable `view.json` index for the local MCP service. Protect it from other users. No private signing seed is written there. Anyone who retains the recovery secret and run configuration can derive past and future generation keys. Replacing the whole directory with a previous valid snapshot requires a separate rollback defense. Storage grows with the run.
+
+The [access policy](src/access.rs) accepts `control HEX_DATA` on the management pipe. The pinned authority signs `ROOT/control/N` with locator `ROOT/KEY/authority`. The JSON body contains exactly `boot`, `revision`, `role`, `action` and `generation`. Start revisions at one and advance by one. The [launcher](https://github.com/mstits/ndn-agent-lab/blob/main/lifecycle.py) shows the wire encoding and acknowledgments.
+
+- A candidate outside the initial comma-separated list waits for `join` with generation zero. Apply the same signed history in order to each peer.
+- `revoke` denies a specific positive generation for that publisher. Peers stop admitting its announcements, fetching its data and serving the affected packets. A gap inside a revoked range blocks contiguous progress on that stream. Provision a fresh identity to continue.
+- `leave` with generation zero removes the role from future vectors, preserves other cursors and retires that name for the run. The group allows 32 distinct identities over its lifetime.
+
+A change takes effect locally once delivered. The supervisor must deliver missed controls to returning peers before allowing traffic. These are lab-specific signed controls. They do not invalidate independent caches or encrypt prior publications.
 
 ## Reproduce the cross-language check
 
@@ -84,4 +102,4 @@ Names are complete Name TLVs. Use Python bytes or Node Buffers. JavaScript uses 
 
 The [packet module](src/packet.rs) implements a narrow [v0.3 Data](https://docs.named-data.net/NDN-packet-spec/current/data.html) profile with Content, optional Blob type and freshness, and Ed25519 with a Name KeyLocator. Verification covers the original signed bytes. Unknown or unsupported fields are rejected. The `unix-client` feature adds bounded single-packet fetch and exact Interest replies on a local forwarder face. It handles bare Data and a subset of unfragmented NDNLPv2. The [catalog crate](crates/catalog/src/lib.rs) shares operator-selected names, public keys and optional packet digests.
 
-This is a prototype. Authenticate announcements before merging and keep successful delivery state separate from advertised progress. The continuous lab uses fixed membership, one epoch per run and a pinned issuer. It keeps no private keys on disk. Durable restart, general trust chains, revocation and browser transports remain outside this profile.
+This is a prototype. Authenticate announcements before merging and keep successful delivery state separate from advertised progress. The live peer uses one epoch per run and a pinned issuer. General trust chains, automated cross-site control distribution and browser transports remain outside this profile.

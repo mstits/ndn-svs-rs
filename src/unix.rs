@@ -127,6 +127,14 @@ pub async fn fetch_verified(
     key: &[u8],
     pin: &[u8],
 ) -> Result<VerifiedData> {
+    let wire = fetch_wire(socket, name).await?;
+    let content = packet::verify_data(&wire, name, key, pin)?;
+    Ok(VerifiedData { wire, content })
+}
+
+/// Fetch one bounded Data packet. Callers must authenticate the packet
+/// against a trusted name and signer before using any part of it.
+pub async fn fetch_wire(socket: &Path, name: &[u8]) -> Result<Bytes> {
     let interest = packet::interest(name, LIFETIME_MS)?;
     let exchange = async {
         let mut stream = UnixStream::connect(socket)
@@ -136,9 +144,7 @@ pub async fn fetch_verified(
             .write_all(&interest)
             .await
             .map_err(|_| "failed to send Interest")?;
-        let wire = read_data(&mut stream).await?;
-        let content = packet::verify_data(&wire, name, key, pin)?;
-        Ok(VerifiedData { wire, content })
+        read_data(&mut stream).await
     };
     timeout(Duration::from_millis(LIFETIME_MS.into()), exchange)
         .await

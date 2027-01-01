@@ -114,6 +114,23 @@ impl Group {
         })
     }
 
+    /// Retain verified per-publisher cursors when an authorized member joins
+    /// or leaves. Removed identities no longer appear in outgoing vectors.
+    pub fn reconfigure(&mut self, names: &[Bytes]) -> Result<()> {
+        if names.len() > 32 {
+            return Err("too many publishers");
+        }
+        let keep = names
+            .iter()
+            .map(|n| name_value(n))
+            .collect::<Result<Vec<_>>>()?;
+        self.members.retain(|name, _| keep.contains(name));
+        for name in keep {
+            self.members.entry(name).or_default();
+        }
+        Ok(())
+    }
+
     pub fn vector(&self) -> Result<Bytes> {
         let mut v = Vector::default();
         for (member, p) in &self.members {

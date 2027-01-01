@@ -1,5 +1,6 @@
 //! NDN packet and SVS v3 primitives. Authenticate announcements before
 //! reconciling vectors. Advertised sequence numbers are not receipts.
+pub mod access;
 pub mod certificate;
 pub mod discovery;
 pub mod packet;
