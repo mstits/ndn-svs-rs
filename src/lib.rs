@@ -1,7 +1,9 @@
 //! NDN packet and SVS v3 primitives. Authenticate announcements before
 //! reconciling vectors. Advertised sequence numbers are not receipts.
+pub mod certificate;
 pub mod discovery;
 pub mod packet;
+pub mod stream;
 pub mod sync;
 use bytes::Bytes;
 use ndn_tlv::{TlvReader, TlvWriter};

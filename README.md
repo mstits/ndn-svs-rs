@@ -27,6 +27,19 @@ The [lab discovery schema](src/discovery.rs) binds an ephemeral Ed25519 pin to o
 
 The packet API encodes typed SegmentNameComponents and signs FinalBlockId inside MetaInfo. Use a trusted manifest to choose the expected final index, byte count and object digest. Each segment must pass verification before reassembly. The host limits requests and checks the reassembled bytes.
 
+## Continuous native peer
+
+```sh
+cargo build --locked --features unix-client --bin ndn-peer
+cargo test --locked --workspace --all-features
+```
+
+The [Rust peer](src/bin/peer/main.rs) has a producer, consumer and Sync engine on a single private NDNd face. Use [the lab launcher](https://github.com/mstits/ndn-agent-lab#continuous-publishers-and-partitions) to provide a dedicated socket, routes, run membership, enrollment and an independent verifier. The peer requires no Python or JavaScript runtime. Its control pipe handles enrollment, timing and counters.
+
+The [group module](src/stream.rs) binds typed version 3 Sync Interests to their application parameters. It accepts progress only from the corresponding authenticated publisher. A claimed third-party sequence can echo previously verified announcements. The consumer fetches exact names independently per publisher. A contiguous delivery cursor and a rolling digest advance after verification and a successful spool write. Retries preserve holes until the missing Data arrives.
+
+The [certificate profile](src/certificate.rs) supports [NDN v0.3 certificates](https://docs.named-data.net/NDN-packet-spec/current/certificate.html) with KEY content, Ed25519 SubjectPublicKeyInfo, a named issuer and UTC ValidityPeriod. The authority pin, group epoch and number of sequences per signing generation are provisioned out of band. Certificates use `/<run>/<role>/KEY/<generation>/issuer/v=<generation>`. A retired generation remains usable only to verify its historical range while the certificate is valid. A fresh group name prevents key identifier collisions across runs. Each link also uses fresh TLS identities independently of publisher rotation.
+
 ## Reproduce the cross-language check
 
 The [fixture](interop/restart.json) covers three producers, a restart, a stale claim and a sequence crossing 255. The independent checks use a sibling agent lab environment, Node 24.24 and the [NDNd source](https://github.com/named-data/ndnd/tree/c269ab623a92e8bee759a8b8e88655d14acd6ba1/std/ndn/svs/v3) with Go 1.27. Run from this directory after building. For Python, prepare the environment in [the agent lab](https://github.com/mstits/ndn-agent-lab) first.
@@ -71,4 +84,4 @@ Names are complete Name TLVs. Use Python bytes or Node Buffers. JavaScript uses 
 
 The [packet module](src/packet.rs) implements a narrow [v0.3 Data](https://docs.named-data.net/NDN-packet-spec/current/data.html) profile with Content, optional Blob type and freshness, and Ed25519 with a Name KeyLocator. Verification covers the original signed bytes. Unknown or unsupported fields are rejected. The `unix-client` feature adds bounded single-packet fetch and exact Interest replies on a local forwarder face. It handles bare Data and a subset of unfragmented NDNLPv2. The [catalog crate](crates/catalog/src/lib.rs) shares operator-selected names, public keys and optional packet digests.
 
-This is a prototype. Authenticate announcements before merging and keep successful delivery state separate from advertised progress. The lab exercises a finite publisher and consumer. Long-lived membership, general certificate chains, enrollment and browser transports remain outside the current scope.
+This is a prototype. Authenticate announcements before merging and keep successful delivery state separate from advertised progress. The continuous lab uses fixed membership, one epoch per run and a pinned issuer. It keeps no private keys on disk. Durable restart, general trust chains, revocation and browser transports remain outside this profile.

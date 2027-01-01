@@ -20,7 +20,9 @@ pub struct VerifiedData {
 }
 
 /// Read a bounded frame and retain the opaque PIT token for producer replies.
-async fn read_frame(socket: &mut UnixStream) -> Result<(Bytes, Option<Bytes>)> {
+pub async fn read_frame(
+    socket: &mut (impl tokio::io::AsyncRead + Unpin),
+) -> Result<(Bytes, Option<Bytes>)> {
     let mut buf = [0u8; MAX_FRAME];
     socket
         .read_exact(&mut buf[..2])
@@ -89,6 +91,16 @@ pub async fn respond_once(
     let Some(data) = objects.get(name.as_ref()) else {
         return Ok(false);
     };
+    reply(socket, token, data).await?;
+    Ok(true)
+}
+
+/// Echo the original opaque LP token on an exact Data reply.
+pub async fn reply(
+    socket: &mut (impl tokio::io::AsyncWrite + Unpin),
+    token: Option<Bytes>,
+    data: &[u8],
+) -> Result<()> {
     if data.len() > MAX_BYTES {
         return Err("oversized Data");
     }
@@ -105,7 +117,7 @@ pub async fn respond_once(
         .write_all(&response.finish())
         .await
         .map_err(|_| "failed to respond")?;
-    Ok(true)
+    Ok(())
 }
 
 /// Ask for an exact object, validate its original signed wire and return provenance.

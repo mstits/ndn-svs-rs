@@ -129,6 +129,22 @@ impl Sync {
     }
 }
 
+#[pyfunction]
+fn issue_certificate(
+    root: &str,
+    role: &str,
+    generation: u64,
+    pin: &[u8],
+    seed: &[u8],
+    now: u64,
+) -> PyResult<Vec<u8>> {
+    Ok(
+        svs_v3_lab::certificate::issue(root, role, generation, pin, seed, now)
+            .map_err(value_error)?
+            .to_vec(),
+    )
+}
+
 #[pymodule]
 fn ndn_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(public_key, m)?)?;
@@ -142,6 +158,7 @@ fn ndn_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(segment_name, m)?)?;
     m.add_function(wrap_pyfunction!(sign_segment, m)?)?;
     m.add_function(wrap_pyfunction!(verify_segment, m)?)?;
+    m.add_function(wrap_pyfunction!(issue_certificate, m)?)?;
     m.add_class::<Sync>()?;
     Ok(())
 }

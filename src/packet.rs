@@ -37,7 +37,7 @@ fn complete(reader: &TlvReader) -> Result<()> {
     }
 }
 
-fn unwrap_tlv(wire: &[u8], tag: u64) -> Result<Bytes> {
+pub(crate) fn unwrap_tlv(wire: &[u8], tag: u64) -> Result<Bytes> {
     bounded(wire)?;
     let mut reader = TlvReader::new(Bytes::copy_from_slice(wire));
     let body = take(&mut reader, tag)?;
@@ -45,7 +45,7 @@ fn unwrap_tlv(wire: &[u8], tag: u64) -> Result<Bytes> {
     Ok(body)
 }
 
-fn name_value(wire: &[u8]) -> Result<Bytes> {
+pub(crate) fn name_value(wire: &[u8]) -> Result<Bytes> {
     let value = unwrap_tlv(wire, NAME)?;
     if value.is_empty() {
         return Err("empty name");
@@ -54,7 +54,7 @@ fn name_value(wire: &[u8]) -> Result<Bytes> {
     Ok(value)
 }
 
-fn finish(out: TlvWriter) -> Result<Bytes> {
+pub(crate) fn finish(out: TlvWriter) -> Result<Bytes> {
     let bytes = out.finish();
     bounded(&bytes)?;
     Ok(bytes)
